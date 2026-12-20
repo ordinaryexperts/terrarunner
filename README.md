@@ -15,6 +15,7 @@ It's in the same space as tools like Atlantis, but has nothing to host. Moving w
 - [Security model](#security-model)
 - [Installation](#installation)
 - [Day-to-day use](#day-to-day-use)
+- [Multi-team installs](#multi-team-installs)
 - [Command line, scripts and AI agents](#command-line-scripts-and-ai-agents)
 - [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)
 - [Known issues](#known-issues)
@@ -65,7 +66,7 @@ There are three CloudFormation templates:
 2. **Apply stage.** If there are changes, the Apply stage runs:
    - **Verify** checks that the state hasn't changed since the plan.
    - **Approval** shows the summary, run options, commit and plan hash, with a link to the plan log. A commit that isn't the head of the workspace's branch is flagged (see *Applying another commit*).
-   - **Apply** checks the plan hash and runs `apply tfplan`.
+   - **Apply** checks the plan hash, and that the workspace's variables haven't changed since the plan, then runs `apply tfplan`.
 3. **Stale plans.** Terraform and OpenTofu also refuse a stale saved plan themselves.
 
 Pipelines run in queued mode, so runs never overtake each other.
@@ -93,6 +94,7 @@ They refresh themselves, so long applies aren't cut off at an hour. Provider blo
 - **Check runs** plan unmerged code. They use a separate build role with a read-only state role and no state lock, and the check pipeline has no apply stage. The code being checked can still read the workspace's variables and anything the read-only plan role can read.
 - **Logs and notifications.** Variable values are never printed. Plan output in logs has sensitive values masked by Terraform/OpenTofu. TerraRunner's own change lists contain only addresses and actions.
 - **The pipeline is part of the trust boundary.** Anyone who can edit a workspace's stack, pipeline or CodeBuild projects effectively has its apply rights. Guard those permissions like the apply role.
+- **So are the workspace's variables.** Variables are loaded at plan time and again at apply time, because providers configured from `env/` variables need them. Apply refuses to run if any variable under `/terrarunner/<ws>/` changed since the plan (the plan artifact keeps a fingerprint of them), so a change after approval can't reach the apply. A change made before the plan still applies with it, though, and the approver doesn't see variable values. The runner refuses `AWS_*`, `TF_*`, `CODEBUILD_*`, `PATH` and `HOME` in `env/`, but other environment variables can still change how a run behaves, e.g. another provider's credentials, a proxy, or settings read by git or the shell. So anyone who can write SSM parameters under `/terrarunner/<ws>/` effectively has the workspace's apply rights: grant that write access as you would the approver policy.
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
@@ -187,7 +189,7 @@ provider "aws" {} # region and credentials come from the pipeline
 
 - **Add, change or remove a workspace.** Edit `workspaces.yaml`, merge, then approve the admin plan. Removing a workspace deletes its pipelines and roles. It does **not** destroy the resources it managed, or its state object: destroy those first if that's what you want. Detach its viewer, operator and approver policies from people and roles first: IAM won't delete a policy that is still attached, and the workspace stack's deletion fails.
 - **Uninstalling.** Delete the workspace stacks first (the note above applies), then the `terrarunner-target` stacks in each target account, then the core stack. Empty the artifacts and runner buckets first, every object version included, or the core stack can't delete them. The core stack keeps the state bucket and its KMS key on purpose: delete them yourself once you no longer need the state. KMS waits at least 7 days before deleting a key. A connection you passed in as `ConnectionArn` isn't part of the stack and stays.
-- **Variables.** Parameters under `/terrarunner/<ws>/vars/<name>` become `TF_VAR_<name>`. Parameters under `/terrarunner/<ws>/env/<NAME>` become environment variables, e.g. for provider credentials. Use `SecureString` for secrets. Variables are loaded at plan time and again at apply time, and their values are never printed.
+- **Variables.** Parameters under `/terrarunner/<ws>/vars/<name>` become `TF_VAR_<name>`. Parameters under `/terrarunner/<ws>/env/<NAME>` become environment variables, e.g. for provider credentials. Use `SecureString` for secrets. Variables are loaded at plan time and again at apply time, and their values are never printed. Apply refuses to run if they changed after the plan: start a new run after changing a variable.
 - **Access.** Attach the workspace's managed policies to people, groups, SSO permission sets or automation roles. People who approve usually get viewer, operator and approver. Scripts and AI agents get viewer and operator only.
 - **Approving.** Approve in the CodePipeline console (the approval links to the plan log), or with `bin/terrarunner approve`. Approvals time out after `approval_timeout_minutes` (default 1 day).
 - **Applying another commit** (a feature branch, a tag or an older commit). Run `bin/terrarunner run <ws> --ref <branch>`, or **Release change** in the console with a source revision override. Such runs always wait for approval, even in auto-apply workspaces.
@@ -204,6 +206,94 @@ provider "aws" {} # region and credentials come from the pipeline
   - Targeting is for exceptional cases (Terraform and OpenTofu both warn about it). After a targeted apply, the next full run shows the remaining changes.
 - **Upgrading TerraRunner.** Run `make publish`, point `workspace_template_url` at the new version, and approve the admin plan, which shows N to change. If `target-account.yaml` changed, update those stacks too, from the local `build/templates/target-account.yaml` as in the install steps: other accounts can't read the template URL in the tooling account's runner bucket.
 - **Changing the branch or repository.** Change `branch` or `repository` in the admin workspace's `terraform.tfvars` (or one workspace's entry in `workspaces.yaml`) and approve the admin plan. Each workspace's pipelines then follow the new branch. Update the admin workspace's own stack with the CLI (its `Branch` and `RepositoryId` parameters), because it doesn't manage itself. Push the admin change to the branch the admin pipeline follows at that moment.
+
+## Multi-team installs
+
+One installation can serve many teams, each running and approving only its own workspaces. Three layers keep teams apart:
+
+1. **Target accounts** decide which workspaces may deploy into them. This holds even if a workspace is defined wrongly.
+2. **IAM in the tooling account** decides who can view, run and approve each workspace's pipelines.
+3. **The admin workspace** is the only way to create or change a workspace, and the platform team approves its plans.
+
+### Rules
+
+- **Name workspaces `<team>-<name>`, e.g. `payments-api-prod`.** Team names are lowercase letters and digits, with no hyphens. Then `<team>-*` never matches another team's workspaces (`pay-*` doesn't match `payments-api`), and every permission below can be written as a name wildcard. Workspace names, prefix included, are at most 30 characters.
+- **Each team's target accounts trust only that team's workspaces.** Deploy `target-account.yaml` there with `AllowedWorkspaces=<team>-*`. A workspace of another team, or one put in the wrong account by mistake, can't assume the roles.
+- **Teams get only TerraRunner's viewer, operator and approver permissions in the tooling account.** Anyone who can change a workspace's stack, pipeline or CodeBuild projects has its apply rights (see [Security model](#security-model)). So teams never get CloudFormation access to `terrarunner-ws-*` stacks, `codepipeline:UpdatePipeline`, `codebuild:StartBuild` or `codebuild:UpdateProject` (a build started directly can override its commands and run them as the apply role), or `iam:PassRole` on TerraRunner's roles.
+- **Writing a workspace's variables is part of its apply rights.** A run applies with the variables its plan was made with, and `env/` variables can change how providers authenticate and how the run behaves (see [Security model](#security-model)). Give a team write access to `/terrarunner/<team>-*` only, and only to people you'd let approve.
+- **Separate starting from approving where it matters.** For production workspaces, give the approver permission to a different group (e.g. team leads) than the operator permission.
+- **The platform team approves admin plans.** Teams propose workspace changes by pull request. The admin plan shows every team's changes together.
+
+### Setting it up today
+
+1. **Name** each team's workspaces with its prefix in `workspaces.yaml`.
+2. **Target accounts:** deploy the team's target account stacks with `AllowedWorkspaces=<team>-*`:
+   ```sh
+   aws cloudformation deploy --stack-name terrarunner-target \
+     --template-file build/templates/target-account.yaml --capabilities CAPABILITY_NAMED_IAM \
+     --parameter-overrides ToolingAccountId=<tooling account id> AllowedWorkspaces='payments-*' \
+       ApplyPolicyArns=<comma-separated managed policy ARNs>
+   ```
+3. **Access:** make one IAM Identity Center permission set per team and role (e.g. `payments-operator`, `payments-approver`) in the tooling account.
+   - With a few workspaces per team, attach each workspace's `terrarunner-<ws>-viewer`, `-operator` and `-approver` policies.
+   - With more, a permission set runs out of policy attachments. Write the same permissions once with the team's prefix instead (an inline policy, with `REGION` and `TOOLING` filled in):
+     ```json
+     {
+       "Version": "2012-10-17",
+       "Statement": [
+         { "Sid": "View", "Effect": "Allow", "Action": ["codepipeline:Get*", "codepipeline:List*"],
+           "Resource": ["arn:aws:codepipeline:REGION:TOOLING:terrarunner-payments-*",
+                        "arn:aws:codepipeline:REGION:TOOLING:terrarunner-payments-*/*"] },
+         { "Sid": "ListPipelines", "Effect": "Allow", "Action": "codepipeline:ListPipelines", "Resource": "*" },
+         { "Sid": "Builds", "Effect": "Allow",
+           "Action": ["codebuild:BatchGetBuilds", "codebuild:ListBuildsForProject", "codebuild:BatchGetProjects"],
+           "Resource": "arn:aws:codebuild:REGION:TOOLING:project/terrarunner-payments-*" },
+         { "Sid": "Logs", "Effect": "Allow", "Action": "logs:GetLogEvents",
+           "Resource": "arn:aws:logs:REGION:TOOLING:log-group:/terrarunner/codebuild:log-stream:payments-*" },
+         { "Sid": "Run", "Effect": "Allow",
+           "Action": ["codepipeline:StartPipelineExecution", "codepipeline:StopPipelineExecution", "codepipeline:RetryStageExecution"],
+           "Resource": "arn:aws:codepipeline:REGION:TOOLING:terrarunner-payments-*" }
+       ]
+     }
+     ```
+     Add the logs key and connection statements from a workspace's viewer policy. The approver's statement is `codepipeline:PutApprovalResult` on `arn:aws:codepipeline:REGION:TOOLING:terrarunner-payments-*/*/Approval`. `StopPipelineExecution` above also lets the team stop main pipeline runs; leave it out to allow stopping only checks (`terrarunner-payments-*_check`).
+   - `ListPipelines` can't be limited, so teams see every pipeline's name, but nothing else about other teams' pipelines.
+4. **Variables:** grant `ssm:PutParameter`, `ssm:GetParameter*` and `ssm:DeleteParameter` on `arn:aws:ssm:REGION:TOOLING:parameter/terrarunner/payments-*`, plus `kms:Encrypt` on the key used for `SecureString` parameters.
+5. **Workspace definitions:** teams propose changes to `workspaces.yaml` by pull request, and the platform team reviews and approves the admin plan.
+
+Limits of this today: all workspaces notify the same SNS topic (email or Slack channel), `workspaces.yaml` is one file that all teams edit, and nothing but review stops an entry from using another team's prefix or a production account without approval (the target account's `AllowedWorkspaces` still refuses it at run time).
+
+### Planned: team support
+
+Not available yet. This is the intended design; feedback is welcome in an issue.
+
+- **`teams.yaml`**, owned by the platform team, next to the admin workspace's `main.tf`. It says what each team may use:
+  ```yaml
+  teams:
+    payments:
+      accounts: ["111111111111", "222222222222"]
+      production_accounts: ["222222222222"] # workspaces here must use approval
+      repositories: ["acme/payments-infra"]
+      notifications: { email: payments-infra@example.com, slack_channel_id: C0123456789 }
+  ```
+- **`teams/<team>.yaml`**, owned by each team (through CODEOWNERS), lists that team's workspaces with the same fields as `workspaces.yaml`. The admin workspace reads all of them, and its plan fails, naming the file and entry, when an entry:
+  - doesn't start with `<team>-`, or has the same name as another entry
+  - targets an account not in the team's `accounts`
+  - uses a repository not in the team's `repositories`
+  - turns approval off in one of the team's `production_accounts`
+- **A team stack (`team.yaml`)** for each team, created by the admin workspace. It holds:
+  - managed policies `terrarunner-team-<team>-viewer`, `-operator`, `-approver` and `-variables`, scoped by the team's prefix as above, to attach to the team's permission sets
+  - the team's own SNS topic, with its email and Slack channel
+- **Workspace stacks** get a `Team` parameter (tagged `terrarunner:team`) and send notifications to their team's topic instead of the install's.
+- **The CLI** gets `terrarunner list --team <team>`.
+
+The platform team still approves admin plans, and each target account's `AllowedWorkspaces` stays the final check.
+
+### Scale and separate installs
+
+Each workspace creates 6 IAM roles, 3 managed policies, 2 pipelines and 1 stack in the tooling account. The default quota of 1,000 IAM roles per account allows about 160 workspaces. Ask for a quota increase before that, and check the CodePipeline and CloudFormation quotas too.
+
+You can also give each team or business unit its own installation in its own tooling account, with target accounts that trust only that account. Teams are then fully independent, including quotas and upgrades. But each installation needs its own core stack and connection, and whoever administers a tooling account can change its pipelines and skip their approvals. Use separate installations when teams need that independence. Keep one shared installation, run by a platform team, when a central group must keep control of production approvals.
 
 ## Command line, scripts and AI agents
 

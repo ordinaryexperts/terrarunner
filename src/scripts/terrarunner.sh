@@ -16,6 +16,7 @@
 #            main pipeline: BRANCH and BRANCH_HEAD (the branch's head commit
 #            when the run started), to flag runs of any other commit
 #   verify:  EXPECTED_STATE_VERSION    apply:  EXPECTED_PLAN_SHA256
+#   (apply also refuses SSM variables that changed since the plan)
 #
 # Run options: a run started by hand can set the pipeline variables TARGETS
 # and REPLACE to resource addresses (separated by spaces or commas; "none"
@@ -147,8 +148,13 @@ state_version() {
 #   /terrarunner/<ws>/vars/<name>  -> TF_VAR_<name>
 #   /terrarunner/<ws>/env/<NAME>   -> environment variable <NAME>
 # Values are exported without ever being printed.
+# Loads the workspace's SSM variables and sets vars_sha256, a fingerprint of
+# every loaded name and value. Plan keeps it in the encrypted plan artifact
+# (never in logs or pipeline variables: a hash of a short secret can be
+# guessed), and apply refuses to run if the variables have changed since.
+vars_sha256=""
 load_variables() {
-  local prefix="/terrarunner/${WORKSPACE}/" name value kind short count=0
+  local prefix="/terrarunner/${WORKSPACE}/" name value kind short count=0 sums=()
   while IFS= read -r -d '' name && IFS= read -r -d '' value; do
     kind="${name#"$prefix"}"; kind="${kind%%/*}"
     short="${name##*/}"
@@ -167,8 +173,13 @@ load_variables() {
       *) log "skipping SSM parameter $name: not under vars/ or env/"; continue ;;
     esac
     count=$((count + 1))
+    sums+=("$(printf '%s\0%s' "$name" "$value" | sha256sum | cut -d' ' -f1)")
   done < <(aws ssm get-parameters-by-path --path "$prefix" --recursive --with-decryption \
     --output json | jq -j '.Parameters[] | .Name, "\u0000", .Value, "\u0000"')
+  vars_sha256=none
+  if ((${#sums[@]} > 0)); then
+    vars_sha256="$(printf '%s\n' "${sums[@]}" | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+  fi
   log "loaded $count variable(s) from SSM ${prefix}"
 }
 
@@ -318,6 +329,7 @@ case "$step" in
     fi
     mkdir -p "$out"
     cp tfplan .terraform.lock.hcl "$out/"
+    printf '%s\n' "$vars_sha256" >"$out/variables.sha256"
     jq '{changes: .}' <<<"$changes" >"$out/changes.json"
     # The buildspec sources this file: quote every value for the shell.
     {
@@ -351,8 +363,15 @@ case "$step" in
       die "plan hash mismatch (approved $EXPECTED_PLAN_SHA256, got $actual)"
     log "plan hash matches the approved plan ($actual)"
     # Variable values are inside the saved plan, but providers configured from
-    # environment variables (env/) need them again at apply time.
+    # environment variables (env/) need them again at apply time. They must be
+    # the ones the approved plan was made with: a change after approval would
+    # otherwise reach an apply nobody reviewed with it.
     load_variables
+    [[ -s "$plan_dir/variables.sha256" ]] ||
+      die "the saved plan has no variables fingerprint (made by an older TerraRunner); run the pipeline again for a fresh plan"
+    [[ "$vars_sha256" == "$(cat "$plan_dir/variables.sha256")" ]] ||
+      die "variables under /terrarunner/${WORKSPACE}/ changed since this plan was made; run the pipeline again for a fresh plan"
+    log "variables unchanged since plan"
     cp "$plan_dir/tfplan" "$plan_dir/.terraform.lock.hcl" "$tfdir/"
     tf_init -lockfile=readonly
     (cd "$tfdir" && tf apply -input=false -no-color \

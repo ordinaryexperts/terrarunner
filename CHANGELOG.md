@@ -10,7 +10,7 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 
 - CloudFormation templates: `core.yaml` (state, artifact and runner buckets, KMS keys, logs, notifications, repository connection), `target-account.yaml` (plan and apply roles) and `workspace.yaml` (one stack per workspace).
 - Terraform and OpenTofu on equal terms, with exact pinned versions (1.10 or later) checked against the vendor's signature and SHA-256 sums.
-- Saved, encrypted plans pinned by SHA-256. Apply refuses a plan whose hash or state version has changed.
+- Saved, encrypted plans pinned by SHA-256. Apply refuses a plan whose hash or state version has changed, or whose workspace variables (SSM) have changed since the plan.
 - Push-triggered runs from Bitbucket Cloud, GitHub or GitLab through AWS CodeConnections, filtered to each workspace's directory and any extra paths. Each workspace sets its own repository and branch.
 - Cross-account runs with a read-only plan role and a separate apply role. Credentials fail closed: Terraform/OpenTofu sees only the target role's credentials.
 - Approvals through IAM, with viewer, operator and approver policies for each workspace. Optional auto-apply for plain push-triggered runs.
@@ -21,12 +21,14 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - The admin workspace: manage all workspaces from one `workspaces.yaml`.
 - The `bin/terrarunner` CLI with JSON output. `--ref` takes a full commit SHA, or a branch or tag name looked up with `git ls-remote`.
 - A Claude Code skill for agents that use the CLI.
+- A README section on multi-team installs: how to keep teams apart today, and the planned team support.
 
 ### Upgrading a pre-release (0.1.0-dev) install
 
 - **Breaking:** the core stack no longer has `DefaultRepositoryId` or `DefaultBranch`. Each workspace stack takes its own `RepositoryId` (required) and `Branch` (default `main`), because CloudFormation can't change a value that other stacks import. To upgrade: set `repository` and `branch` in the admin workspace's `terraform.tfvars`, update the admin workspace's own stack with `RepositoryId` and `Branch`, point `workspace_template_url` at the new version and approve the admin plan, then update the core stack.
 - **Breaking:** check pipelines and their roles end in `_check` (they ended in `-check` in some builds). Update each target account's `target-account.yaml` stack before the workspace stacks, so the plan role trusts the new check role names.
 - The main pipeline has a second source action, `BranchHead`, and the plan build gets a `BRANCH` variable. Scripts that read a run's commit should pick the `Source` action's revision, not the first one.
+- Runs planned before the upgrade and applied after it fail with "the saved plan has no variables fingerprint": start them again.
 - The viewer policy can read the source connection and its host (`GetConnection`, `GetHost`), which the CLI needs for `--ref` with a name. It still can't use the connection.
 
 [0.1.0]: https://github.com/ordinaryexperts/terrarunner/releases/tag/v0.1.0

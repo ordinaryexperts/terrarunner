@@ -15,4 +15,4 @@ phases:
       - set -a && . ./exports.env && set +a
 artifacts:
   base-directory: .terrarunner-out
-  files: [tfplan, .terraform.lock.hcl, changes.json]
+  files: [tfplan, .terraform.lock.hcl, changes.json, variables.sha256]
