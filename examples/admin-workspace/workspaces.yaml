@@ -1,0 +1,37 @@
+# One entry per TerraRunner workspace; each becomes its own pipeline.
+# Names: lowercase letters, digits and hyphens, at most 30 characters.
+# Required: directory, tool (terraform | opentofu), version (exact X.Y.Z).
+# Optional, with defaults:
+#   target_account: "123456789012"   # default: the tooling account
+#   plan_role: TerraRunnerPlan        # roles from target-account.yaml
+#   apply_role: TerraRunnerApply
+#   approval: true                    # false = apply without waiting (non-prod only)
+#   approval_timeout_minutes: 1440
+#   trigger_subdirectories: true      # false: only files directly in directory
+#                                     # (when directory contains other workspaces)
+#   extra_trigger_paths: [modules/**] # its own directory always triggers
+#   remote_state_read: [network-dev]  # workspaces whose state it may read
+#   repository: owner/repo            # default: repository in terraform.tfvars
+#   branch: main                      # default: branch in terraform.tfvars
+workspaces:
+  network-dev:
+    directory: live/dev/network
+    tool: terraform
+    version: "1.17.3"
+    target_account: "111111111111"
+    approval: false
+    extra_trigger_paths: [modules/network/**]
+
+  network-prod:
+    directory: live/prod/network
+    tool: terraform
+    version: "1.17.3"
+    target_account: "222222222222"
+    extra_trigger_paths: [modules/network/**]
+
+  app-prod:
+    directory: live/prod/app
+    tool: opentofu
+    version: "1.13.11"
+    target_account: "222222222222"
+    remote_state_read: [network-prod]

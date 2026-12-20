@@ -1,0 +1,18 @@
+version: 0.2
+env:
+  exported-variables: [PLAN_SHA256, HAS_CHANGES, STATE_VERSION, SUMMARY, RUN_OPTIONS, RUN_SOURCE, APPROVE_MANUAL_RUN, BUILD_URL]
+phases:
+  install:
+    commands:
+      - aws s3 cp --quiet "s3://${RUNNER_BUCKET}/${RUNNER_KEY}" /tmp/runner.zip
+      - echo "${RUNNER_SHA256}  /tmp/runner.zip" | sha256sum --check --quiet --strict -
+      - unzip -q -o /tmp/runner.zip -d /tmp/terrarunner
+      - TERRARUNNER_KEYS_DIR=/tmp/terrarunner/keys bash /tmp/terrarunner/install-iac.sh "$TOOL" "$IAC_VERSION" /usr/local/bin
+  build:
+    commands:
+      - bash /tmp/terrarunner/terrarunner.sh plan
+      # Exported variables must be set in the buildspec's own shell.
+      - set -a && . ./exports.env && set +a
+artifacts:
+  base-directory: .terrarunner-out
+  files: [tfplan, .terraform.lock.hcl, changes.json]

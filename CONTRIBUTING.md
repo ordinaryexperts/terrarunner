@@ -1,0 +1,40 @@
+# Contributing to TerraRunner
+
+Thanks for helping. Bug reports, docs fixes and pull requests are all welcome. For larger changes, please open an issue first so we can agree on the approach.
+
+## Ground rules
+
+These come from the design. The README's [How it works](README.md#how-it-works) and [Security model](README.md#security-model) sections summarize it.
+
+- **AWS managed services only.** No servers, containers, databases or custom web UI. Avoid Lambda or other application code unless native AWS features can't do the job.
+- **Installed with CloudFormation.** The deliverables are templates, buildspecs and the runner bundle.
+- **Terraform and OpenTofu are equal.** Everything must work with both, and neither is the default. Use neutral names, such as "IaC version" rather than "Terraform version".
+- **Plan integrity.** Apply runs only the saved, approved plan. Never re-plan at apply or pass extra flags there.
+- **Plans and state are sensitive.** Never log or export attribute values.
+
+## Development
+
+```sh
+make package   # build/runner.zip and build/templates/*.yaml
+make lint      # cfn-lint, shellcheck, tflint (Docker is used if shellcheck/tflint aren't installed)
+make publish   # upload to your core stack's runner bucket (uses AWS_PROFILE / AWS_REGION)
+```
+
+Deploy only the templates in `build/templates/`. The ones in `src/templates/` contain placeholders that `make package` fills in.
+
+There are no automated tests yet; they're planned. Until then, test a change by deploying to a sandbox account and running real pipelines with both Terraform and OpenTofu. Say what you tested in the pull request.
+
+### Template rules learned the hard way
+
+- No YAML anchors or aliases (CloudFormation rejects them).
+- `Fn::Join` delimiters must be literal strings.
+- Write IAM `Condition` blocks in block style, not flow style `{ ... }`. The Terraform AWS provider's YAML parser rejects flow style when the admin workspace reads a stack's template back.
+- Don't change the `Description` of named IAM managed policies. CloudFormation replaces the policy, the replacement fails because the name already exists, and existing stacks can't be upgraded.
+- Every resource name derived from a workspace must stay unique across workspaces. Workspace names are `[a-z0-9-]`, so derived names use `_` before a fixed suffix (`terrarunner-<ws>_check`) to stay clear of every workspace name. Don't add a `-suffix` that a workspace name could end with.
+
+## Pull requests
+
+- Keep each change focused, and update the README when behaviour changes.
+- Add user-visible changes to the top section of [CHANGELOG.md](CHANGELOG.md). Mark breaking changes **Breaking**, with the upgrade steps.
+- `make lint` must pass.
+- By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

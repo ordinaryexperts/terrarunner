@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# terrarunner: command-line client for TerraRunner workspaces, for people,
+# scripts and AI agents. Runs on your machine with the AWS CLI v2 and jq, and
+# uses your normal AWS credentials (AWS_PROFILE, AWS_REGION): it needs the
+# workspace's viewer policy, plus the operator policy to start runs, plus the
+# approver policy to approve. It never touches state or saved plans.
+#
+#   terrarunner list
+#   terrarunner status WS
+#   terrarunner check WS [--ref REF] [--target ADDR]... [--replace ADDR]...
+#   terrarunner run WS [--ref REF] [--target ADDR]... [--replace ADDR]...
+#   terrarunner wait WS EXECUTION_ID [--timeout SECONDS]
+#   terrarunner show WS EXECUTION_ID [--plan | --log]
+#   terrarunner approve WS EXECUTION_ID --sha PLAN_SHA256 [--reject] [--comment TEXT]
+#
+# Add --json to any command for machine-readable output.
+#
+#   check   plan only, in the workspace's check pipeline: never applies, state
+#           is read-only. --ref is a full commit SHA, or a branch or tag
+#           (looked up in the workspace's repository with git ls-remote);
+#           default: the workspace's branch.
+#   run     the real pipeline: plan, then approval, then apply. A run started
+#           here always waits for approval, even in auto-apply workspaces.
+#   wait    exit status 0 succeeded, 2 waiting for approval, 1 failed or
+#           stopped, 3 timed out.
+#   show    plan result and the list of changes (addresses and actions only);
+#           --plan prints the plan text, --log the whole build log.
+#   approve approves only if the run's plan hash is the one you reviewed.
+set -euo pipefail
+
+die() { echo "terrarunner: $*" >&2; exit 1; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
+command -v aws >/dev/null || die "the AWS CLI v2 is required"
+command -v jq >/dev/null || die "jq is required"
+export AWS_PAGER=""
+
+json=false
+args=()
+for a in "$@"; do
+  case "$a" in
+    --json) json=true ;;
+    -h | --help) usage ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- "${args[@]}"
+[[ $# -ge 1 ]] || usage 1
+cmd="$1"
+shift
+
+main_pipeline() { echo "terrarunner-$1"; }
+check_pipeline() { echo "terrarunner-$1_check"; }
+valid_ws() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,29}$ ]] || die "'$1' is not a workspace name"
+}
+
+# Pipeline (main or check) that owns an execution. A run just started can take
+# a few seconds to become readable, so "not found" is retried for up to ~30s;
+# any other error is reported at once.
+pipeline_of() {
+  local ws="$1" ex="$2" p err try
+  for try in 1 2 3 4 5 6 7; do
+    for p in "$(main_pipeline "$ws")" "$(check_pipeline "$ws")"; do
+      if err="$(aws codepipeline get-pipeline-execution --pipeline-name "$p" \
+        --pipeline-execution-id "$ex" --output json 2>&1 >/dev/null)"; then
+        echo "$p"
+        return
+      fi
+      [[ "$err" == *PipelineExecutionNotFoundException* || "$err" == *PipelineNotFoundException* ]] \
+        || die "reading execution $ex of $p: $err"
+    done
+    [[ $try -lt 7 ]] && sleep 5
+  done
+  die "execution $ex not found in workspace $1's pipelines"
+}
+
+# The Plan action of an execution: status, output variables, build id.
+plan_action() {
+  aws codepipeline list-action-executions --pipeline-name "$1" \
+    --filter "pipelineExecutionId=$2" --output json |
+    jq -c '[.actionExecutionDetails[] | select(.actionName == "Plan")] | sort_by(.startTime) | last // {}'
+}
+
+build_log() {
+  local build="$1" info group stream tok="" resp next
+  info="$(aws codebuild batch-get-builds --ids "$build" --output json)"
+  group="$(jq -r '.builds[0].logs.groupName // empty' <<<"$info")"
+  stream="$(jq -r '.builds[0].logs.streamName // empty' <<<"$info")"
+  [[ -n "$group" && -n "$stream" ]] || die "no log for build $build yet"
+  while :; do
+    resp="$(aws logs get-log-events --log-group-name "$group" --log-stream-name "$stream" \
+      --start-from-head ${tok:+--next-token "$tok"} --output json)"
+    jq -j '.events[] | .message | if endswith("\n") then . else . + "\n" end' <<<"$resp"
+    next="$(jq -r '.nextForwardToken' <<<"$resp")"
+    [[ "$next" == "$tok" ]] && break
+    tok="$next"
+  done
+}
+
+# Builds the --variables JSON for TARGETS / REPLACE.
+run_variables() {
+  local -n _t="$1" _r="$2"
+  local t="" r=""
+  ((${#_t[@]})) && t="$(printf '%s ' "${_t[@]}")"
+  ((${#_r[@]})) && r="$(printf '%s ' "${_r[@]}")"
+  ((${#t} <= 1000 && ${#r} <= 1000)) || die "TARGETS and REPLACE are limited to 1000 characters each"
+  jq -cn --arg t "${t% }" --arg r "${r% }" \
+    '[if $t != "" then {name: "TARGETS", value: $t} else empty end,
+      if $r != "" then {name: "REPLACE", value: $r} else empty end]'
+}
+
+# Commit that branch or tag REF points to in pipeline P's repository. Read with
+# `git ls-remote`, so it is the pushed commit and works from any directory.
+# Tries remotes of the current checkout that point at the repository first
+# (they already have your credentials), then the provider's SSH and HTTPS URLs.
+# git never prompts for credentials.
+resolve_ref() {
+  local ref="$1" p="$2" src repo conn conninfo provider hostarn host="" sshhost="" u name out="" reached=""
+  local urls=() head tag peeled
+  if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then echo "$ref"; return; fi
+  src="$(aws codepipeline get-pipeline --name "$p" --output json |
+    jq -c '[.pipeline.stages[].actions[] | select(.actionTypeId.category == "Source")][0].configuration')"
+  repo="$(jq -r '.FullRepositoryId // empty' <<<"$src")"
+  conn="$(jq -r '.ConnectionArn // empty' <<<"$src")"
+  [[ -n "$repo" ]] || die "can't find $p's repository; pass a full commit SHA"
+
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    while read -r name u; do
+      u="${u%/}"; u="${u%.git}"
+      if [[ "${u,,}" == *"/${repo,,}" || "${u,,}" == *":${repo,,}" ]]; then urls+=("$name"); fi
+    done < <(git remote -v | awk '$3 == "(fetch)" {print $1, $2}')
+  fi
+
+  conninfo="$(aws codeconnections get-connection --connection-arn "$conn" --output text \
+    --query 'Connection.[ProviderType,HostArn]' 2>/dev/null)" || conninfo=""
+  read -r provider hostarn <<<"$conninfo"
+  case "$provider" in
+    Bitbucket) host=bitbucket.org sshhost=ssh.bitbucket.org ;;
+    GitHub) host=github.com ;;
+    GitLab) host=gitlab.com ;;
+    GitHubEnterpriseServer | GitLabSelfManaged)
+      host="$(aws codeconnections get-host --host-arn "$hostarn" --output text \
+        --query ProviderEndpoint 2>/dev/null)" || host=""
+      host="${host#*://}"; host="${host%%/*}" ;;
+  esac
+  [[ -n "$host" ]] && urls+=("git@${sshhost:-$host}:$repo.git" "https://$host/$repo.git")
+  [[ ${#urls[@]} -gt 0 ]] ||
+    die "can't find where $repo is hosted (run from a checkout of it, or ask for the viewer policy); pass a full commit SHA"
+
+  for u in "${urls[@]}"; do
+    if out="$(GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never \
+      GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes" \
+      git ls-remote "$u" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}" 2>/dev/null)"; then
+      reached="$u"; break
+    fi
+  done
+  [[ -n "$reached" ]] || die "can't read $repo with git (tried: ${urls[*]}); pass a full commit SHA"
+  head="$(awk -v r="refs/heads/$ref" '$2 == r {print $1}' <<<"$out")"
+  tag="$(awk -v r="refs/tags/$ref" '$2 == r {print $1}' <<<"$out")"
+  peeled="$(awk -v r="refs/tags/$ref^{}" '$2 == r {print $1}' <<<"$out")"
+  [[ -n "$head" && -n "$tag" ]] && die "'$ref' is both a branch and a tag in $repo; pass a full commit SHA"
+  [[ -n "$head$tag" ]] || die "no branch or tag '$ref' in $repo (is it pushed?)"
+  echo "${head:-${peeled:-$tag}}"
+}
+
+start() {
+  local kind="$1" ws="$2" ref="" sha="" p vars ex
+  shift 2
+  local targets=() replaces=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ref) ref="${2:?--ref needs a value}"; shift 2 ;;
+      --target) targets+=("${2:?--target needs an address}"); shift 2 ;;
+      --replace) replaces+=("${2:?--replace needs an address}"); shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  if [[ $kind == check ]]; then p="$(check_pipeline "$ws")"; else p="$(main_pipeline "$ws")"; fi
+  local cli=(aws codepipeline start-pipeline-execution --name "$p" --output text --query pipelineExecutionId)
+  vars="$(run_variables targets replaces)"
+  [[ "$vars" != "[]" ]] && cli+=(--variables "$vars")
+  if [[ -n "$ref" ]]; then
+    sha="$(resolve_ref "$ref" "$p")"
+    cli+=(--source-revisions "actionName=Source,revisionType=COMMIT_ID,revisionValue=$sha")
+  fi
+  ex="$("${cli[@]}")"
+  if $json; then
+    jq -n --arg ws "$ws" --arg p "$p" --arg ex "$ex" --arg c "${sha:-branch head}" --arg k "$kind" \
+      '{workspace: $ws, kind: $k, pipeline: $p, execution_id: $ex, commit: $c}'
+  else
+    echo "$ex"
+    echo "started $kind of $ws in $p (commit: ${sha:-branch head}); next: terrarunner wait $ws $ex" >&2
+  fi
+}
+
+case "$cmd" in
+  list)
+    aws codepipeline list-pipelines --output json |
+      jq -r '.pipelines[].name | select(startswith("terrarunner-") and (endswith("_check") | not))
+             | ltrimstr("terrarunner-")' |
+      if $json; then jq -Rn '[inputs]'; else cat; fi
+    ;;
+
+  status)
+    ws="${1:?usage: terrarunner status WS}"
+    valid_ws "$ws"
+    p="$(main_pipeline "$ws")"
+    state="$(aws codepipeline get-pipeline-state --name "$p" --output json)"
+    recent="$(aws codepipeline list-pipeline-executions --pipeline-name "$p" --max-items 5 --output json)"
+    out="$(jq -n --arg ws "$ws" --arg p "$p" --argjson s "$state" --argjson r "$recent" '{
+      workspace: $ws, pipeline: $p,
+      stages: [$s.stageStates[] | {stage: .stageName, status: (.latestExecution.status // null),
+               execution_id: (.latestExecution.pipelineExecutionId // null)}],
+      waiting_for_approval: [$s.stageStates[] | select(any(.actionStates[]?; .actionName == "Approval"
+               and .latestExecution.status == "InProgress")) | {stage: .stageName,
+               execution_id: .latestExecution.pipelineExecutionId}],
+      recent: [$r.pipelineExecutionSummaries[] | {execution_id: .pipelineExecutionId, status,
+               trigger: .trigger.triggerType, started: .startTime,
+               commit: ([.sourceRevisions[]? | select(.actionName == "Source") | .revisionId][0] // null)}] }')"
+    if $json; then echo "$out"; else
+      jq -r '"\(.workspace) (\(.pipeline))",
+        (.stages[] | "  \(.stage): \(.status // "-") \(.execution_id // "")"),
+        (if (.waiting_for_approval | length) > 0 then
+          (.waiting_for_approval[] | "  WAITING FOR APPROVAL: \(.execution_id) (stage \(.stage))") else empty end),
+        "  recent runs:",
+        (.recent[] | "    \(.execution_id)  \(.status)  \(.trigger)  \(.commit // "" | .[0:12])  \(.started)")' <<<"$out"
+    fi
+    ;;
+
+  check | run)
+    ws="${1:?usage: terrarunner $cmd WS [options]}"
+    valid_ws "$ws"
+    shift
+    start "$cmd" "$ws" "$@"
+    ;;
+
+  wait)
+    ws="${1:?usage: terrarunner wait WS EXECUTION_ID}"
+    ex="${2:?usage: terrarunner wait WS EXECUTION_ID}"
+    valid_ws "$ws"
+    shift 2
+    timeout=3600
+    [[ "${1:-}" == --timeout ]] && timeout="${2:?--timeout needs seconds}"
+    p="$(pipeline_of "$ws" "$ex")"
+    end=$((SECONDS + timeout))
+    while :; do
+      st="$(aws codepipeline get-pipeline-execution --pipeline-name "$p" \
+        --pipeline-execution-id "$ex" --query pipelineExecution.status --output text)"
+      if [[ $st == InProgress ]]; then
+        if aws codepipeline get-pipeline-state --name "$p" --output json | jq -e --arg ex "$ex" '
+            [.stageStates[] | select(.latestExecution.pipelineExecutionId == $ex)
+             | .actionStates[] | select(.actionName == "Approval" and .latestExecution.status == "InProgress")]
+            | length > 0' >/dev/null; then
+          st=WaitingForApproval
+        fi
+      fi
+      case "$st" in
+        InProgress) ((SECONDS < end)) || st=TimedOut ;;
+      esac
+      [[ $st != InProgress ]] && break
+      sleep 15
+    done
+    if $json; then jq -n --arg ex "$ex" --arg p "$p" --arg st "$st" '{execution_id: $ex, pipeline: $p, status: $st}'
+    else echo "$st"; fi
+    case "$st" in
+      Succeeded) exit 0 ;;
+      WaitingForApproval) exit 2 ;;
+      TimedOut) exit 3 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+
+  show)
+    ws="${1:?usage: terrarunner show WS EXECUTION_ID}"
+    ex="${2:?usage: terrarunner show WS EXECUTION_ID}"
+    valid_ws "$ws"
+    mode="${3:-}"
+    p="$(pipeline_of "$ws" "$ex")"
+    act="$(plan_action "$p" "$ex")"
+    build="$(jq -r '.output.executionResult.externalExecutionId // empty' <<<"$act")"
+    [[ -n "$build" ]] || die "the plan for $ex hasn't started yet"
+    log="$(build_log "$build")"
+    case "$mode" in
+      --log) echo "$log"; exit 0 ;;
+      --plan) awk '/^TERRARUNNER: PLAN END/{f=0} f; /^TERRARUNNER: PLAN BEGIN/{f=1}' <<<"$log"; exit 0 ;;
+      "") ;;
+      *) die "unknown option $mode" ;;
+    esac
+    ex_status="$(aws codepipeline get-pipeline-execution --pipeline-name "$p" \
+      --pipeline-execution-id "$ex" --query pipelineExecution.status --output text)"
+    out="$(jq -n --arg ws "$ws" --arg p "$p" --arg ex "$ex" --arg st "$ex_status" \
+      --argjson a "$act" --arg log "$log" '
+      ($log | split("\n")) as $lines | {
+        workspace: $ws, pipeline: $p, execution_id: $ex, status: $st,
+        kind: (if ($p | endswith("_check")) then "check" else "run" end),
+        plan_status: ($a.status // null),
+        plan: ($a.output.outputVariables // {}),
+        changes: [$lines[] | capture("^TERRARUNNER: CHANGE (?<action>\\S+) (?<rest>.*)$")
+          | (.rest | capture("^(?<address>.*?)(?: \\((?:moved from (?<moved_from>.*)|(?<import>import))\\))?$"))
+            as $r | {action, address: $r.address}
+          + (if $r.moved_from then {moved_from: $r.moved_from} else {} end)
+          + (if $r.import then {importing: true} else {} end)],
+        errors: [$lines[] | select(startswith("TERRARUNNER: ERROR:") or test("^(Error|│ Error): "))]
+      }')"
+    if $json; then echo "$out"; else
+      jq -r '"\(.kind) \(.execution_id) of \(.workspace): \(.status) (plan \(.plan_status // "-"))",
+        (if .plan.SUMMARY then "  plan: \(.plan.SUMMARY)" else empty end),
+        (if .plan.RUN_OPTIONS then "  run: \(.plan.RUN_OPTIONS); \(.plan.RUN_SOURCE // "")" else empty end),
+        (if .plan.PLAN_SHA256 then "  plan sha256: \(.plan.PLAN_SHA256)" else empty end),
+        (if (.changes | length) > 0 then "  changes:", (.changes[] | "    \(.action) \(.address)"
+          + (if .moved_from then " (moved from \(.moved_from))" else "" end)) else empty end),
+        (if (.errors | length) > 0 then "  errors:", (.errors[] | "    \(.)") else empty end)' <<<"$out"
+      if [[ "$(jq -r .plan_status <<<"$out")" == Failed && "$(jq '.errors | length' <<<"$out")" == 0 ]]; then
+        echo "  last lines of the build log:"
+        tail -n 30 <<<"$log" | sed 's/^/    /'
+      fi
+    fi
+    ;;
+
+  approve)
+    ws="${1:?usage: terrarunner approve WS EXECUTION_ID --sha PLAN_SHA256}"
+    ex="${2:?usage: terrarunner approve WS EXECUTION_ID --sha PLAN_SHA256}"
+    valid_ws "$ws"
+    shift 2
+    sha="" result=Approved comment=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --sha) sha="${2:?--sha needs a value}"; shift 2 ;;
+        --reject) result=Rejected; shift ;;
+        --comment) comment="${2:?--comment needs text}"; shift 2 ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    [[ -n "$sha" ]] || die "--sha is required: the plan hash you reviewed (terrarunner show)"
+    p="$(main_pipeline "$ws")"
+    actual="$(plan_action "$p" "$ex" | jq -r '.output.outputVariables.PLAN_SHA256 // empty')"
+    [[ "$actual" == "$sha" ]] || die "plan hash of $ex is '${actual:-none}', not the one given; review it again"
+    pending="$(aws codepipeline get-pipeline-state --name "$p" --output json | jq -c --arg ex "$ex" '
+      [.stageStates[] | select(.latestExecution.pipelineExecutionId == $ex) | .stageName as $s
+       | .actionStates[] | select(.actionName == "Approval" and .latestExecution.status == "InProgress")
+       | {stage: $s, token: .latestExecution.token}] | first // empty')"
+    [[ -n "$pending" ]] || die "$ex is not waiting for approval"
+    stage="$(jq -r .stage <<<"$pending")"
+    aws codepipeline put-approval-result --pipeline-name "$p" --stage-name "$stage" --action-name Approval \
+      --token "$(jq -r .token <<<"$pending")" --output json \
+      --result "$(jq -cn --arg s "${comment:-$result via terrarunner CLI}" --arg r "$result" '{summary: $s, status: $r}')" >/dev/null
+    if $json; then jq -n --arg ex "$ex" --arg r "$result" --arg sha "$sha" '{execution_id: $ex, result: $r, plan_sha256: $sha}'
+    else echo "$result $ex (plan $sha)"; fi
+    ;;
+
+  help) usage ;;
+  *) usage 1 ;;
+esac

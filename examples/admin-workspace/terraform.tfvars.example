@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars; the URL is printed by `make publish`.
+workspace_template_url = "https://terrarunner-runner-<account>-<region>.s3.<region>.amazonaws.com/templates/<version>/workspace.yaml"
+
+# Defaults for every workspace; a workspace can set its own in workspaces.yaml.
+# Keep them the same as this admin workspace's own stack parameters.
+repository = "<owner>/<repo>"
+branch     = "main"

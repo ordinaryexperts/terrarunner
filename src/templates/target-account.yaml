@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  TerraRunner target account roles (@@VERSION@@): deploy in every account
+  TerraRunner plans and applies into, including the tooling account itself
+  if it is also a target. Creates a read-only plan role and an apply role
+  that only TerraRunner's build roles in the tooling account can assume.
+
+Parameters:
+  ToolingAccountId:
+    Type: String
+    AllowedPattern: "^[0-9]{12}$"
+    Description: Account where the TerraRunner core and pipelines run.
+  RoleNameSuffix:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9-]{0,20}$"
+    Description: >-
+      Optional suffix to create another pair of roles in the same account,
+      for example "Admin" for the admin workspace, or "Network" for a
+      workspace that needs different permissions.
+  PlanPolicyArns:
+    Type: CommaDelimitedList
+    Default: arn:aws:iam::aws:policy/ReadOnlyAccess
+    Description: Managed policies for the plan role (read-only).
+  ApplyPolicyArns:
+    Type: CommaDelimitedList
+    Description: >-
+      Managed policies for the apply role: everything the workspaces using
+      these roles may change. No default on purpose.
+  AllowedWorkspaces:
+    Type: CommaDelimitedList
+    Default: "*"
+    Description: >-
+      Workspace names allowed to use these roles ("*" for all). Each name may
+      contain wildcards, for example "app-*".
+  ProtectTerraRunner:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Deny the apply role any change to TerraRunner itself (its roles,
+      buckets, keys, pipelines, stacks and variables). Set to "false" only for
+      the roles the admin workspace uses.
+
+Conditions:
+  Protect: !Equals [!Ref ProtectTerraRunner, "true"]
+
+Resources:
+  PlanRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "TerraRunnerPlan${RoleNameSuffix}"
+      Path: /terrarunner-target/
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${ToolingAccountId}:root" }
+            Action: sts:AssumeRole
+            Condition:
+              ArnLike:
+                # Each workspace's plan build role and its check (plan-only) build role.
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Join
+                    - ","
+                    - - !Sub
+                        - "arn:*:iam::*:role/terrarunner/plan/terrarunner-${Names}-plan"
+                        - Names: !Join ["-plan,arn:*:iam::*:role/terrarunner/plan/terrarunner-", !Ref AllowedWorkspaces]
+                      - !Sub
+                        - "arn:*:iam::*:role/terrarunner/check/terrarunner-${Names}_check"
+                        - Names: !Join ["_check,arn:*:iam::*:role/terrarunner/check/terrarunner-", !Ref AllowedWorkspaces]
+      ManagedPolicyArns: !Ref PlanPolicyArns
+      Tags: [{ Key: terrarunner, Value: plan }]
+
+  ApplyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "TerraRunnerApply${RoleNameSuffix}"
+      Path: /terrarunner-target/
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${ToolingAccountId}:root" }
+            Action: sts:AssumeRole
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Sub
+                    - "arn:*:iam::*:role/terrarunner/apply/terrarunner-${Names}-apply"
+                    - Names: !Join ["-apply,arn:*:iam::*:role/terrarunner/apply/terrarunner-", !Ref AllowedWorkspaces]
+      ManagedPolicyArns: !If
+        - Protect
+        - !Split [",", !Join [",", [!Join [",", !Ref ApplyPolicyArns], !Ref ProtectPolicy]]]
+        - !Ref ApplyPolicyArns
+      Tags: [{ Key: terrarunner, Value: apply }]
+
+  # Explicit denies win over any Allow in ApplyPolicyArns, so a workload's
+  # apply role can't rewrite the system that governs it.
+  ProtectPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: Protect
+    Properties:
+      ManagedPolicyName: !Sub "TerraRunnerProtect${RoleNameSuffix}"
+      Path: /terrarunner-target/
+      Description: Denies changes to TerraRunner's own resources.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TerraRunnerIAM
+            Effect: Deny
+            NotAction: [iam:Get*, iam:List*]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-target/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-chat/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:policy/terrarunner/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:policy/terrarunner-target/*"
+          - Sid: TerraRunnerBuckets
+            Effect: Deny
+            Action: s3:*
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::terrarunner-state-*"
+              - !Sub "arn:${AWS::Partition}:s3:::terrarunner-artifacts-*"
+              - !Sub "arn:${AWS::Partition}:s3:::terrarunner-runner-*"
+          - Sid: TerraRunnerPipelines
+            Effect: Deny
+            NotAction: [codepipeline:Get*, codepipeline:List*, codebuild:BatchGet*, codebuild:List*]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:codepipeline:*:*:terrarunner-*"
+              - !Sub "arn:${AWS::Partition}:codebuild:*:*:project/terrarunner-*"
+          - Sid: TerraRunnerStacks
+            Effect: Deny
+            NotAction: [cloudformation:Describe*, cloudformation:List*, cloudformation:Get*]
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:*:*:stack/terrarunner-*/*"
+          - Sid: TerraRunnerVariablesAndNotifications
+            Effect: Deny
+            Action: [ssm:*, sns:*, logs:*]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner/*"
+              - !Sub "arn:${AWS::Partition}:sns:*:*:terrarunner-*"
+              - !Sub "arn:${AWS::Partition}:logs:*:*:log-group:/terrarunner/*"
+          - Sid: TerraRunnerKeys
+            Effect: Deny
+            Action: kms:*
+            Resource: "*"
+            Condition:
+              ForAnyValue:StringLike:
+                kms:ResourceAliases: alias/terrarunner/*
+
+Outputs:
+  PlanRoleArn: { Value: !GetAtt PlanRole.Arn }
+  ApplyRoleArn: { Value: !GetAtt ApplyRole.Arn }

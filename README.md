@@ -1,0 +1,323 @@
+# TerraRunner
+
+**Plan → approve → apply for Terraform and OpenTofu, built only from AWS managed services.**
+
+TerraRunner runs your infrastructure-as-code workflow inside your own AWS account with CodePipeline, CodeBuild, S3, IAM, KMS and CloudWatch. There are no servers, containers or databases to run, and no SaaS control plane. You install it with CloudFormation, and each workspace is a pipeline that plans on every merge, waits for an approver, and then applies exactly the plan that was approved.
+
+It's in the same space as tools like Atlantis, but has nothing to host. Moving workspaces off Terraform Cloud / HCP Terraform is a supported use case (see [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)).
+
+> **Status: pre-release (0.1).** Tested with Terraform and OpenTofu in a single-account install (the tooling account is also the target account) and in a cross-account install in an AWS Organization: a separate tooling account running workspaces in several member accounts. Automated tests and a Terraform Cloud inventory tool are still to come. Expect breaking changes before 1.0.
+
+## Contents
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Security model](#security-model)
+- [Installation](#installation)
+- [Day-to-day use](#day-to-day-use)
+- [Command line, scripts and AI agents](#command-line-scripts-and-ai-agents)
+- [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)
+- [Known issues](#known-issues)
+- [Contributing](#contributing) · [License](#license)
+
+## Features
+
+- **Terraform and OpenTofu on equal terms.** Each workspace picks its tool and pins an exact version (1.10 or later). Binaries are checked against the vendor's GPG signature and SHA-256 sums before use.
+- **Apply exactly what was approved.** The binary plan is saved encrypted and pinned by SHA-256. Apply refuses a plan whose hash or state version has changed.
+- **Merges trigger runs.** Bitbucket Cloud, GitHub and GitLab connect through AWS CodeConnections, and only changes under a workspace's directory (plus any extra paths you list) start its pipeline. A workspace whose directory contains other workspaces can trigger on its own files only (`trigger_subdirectories: false`).
+- **No-change runs end without asking anyone to approve.**
+- **Cross-account.** A tooling account assumes a read-only plan role and a separate apply role in each target account.
+- **Locked-down state.** There's one versioned, KMS-encrypted state bucket with S3 native locking. Only TerraRunner's roles and the state admins you name can read state or saved plans.
+- **Approvals through IAM.** Each workspace has viewer, operator and approver policies to attach to people, SSO permission sets or automation.
+- **Optional auto-apply** for non-production workspaces. Only push-triggered full runs apply without a person.
+- **Run options.** Start a run with `-target` or `-replace` addresses. You still get approval and plan pinning.
+- **Check pipelines.** Plan any pushed commit, e.g. a feature branch before merge. They have read-only state access and no apply stage.
+- **Variables and secrets** come from SSM Parameter Store.
+- **Notifications** by email or Slack through SNS.
+- **The admin workspace.** Manage all workspaces from one `workspaces.yaml` that TerraRunner itself plans and applies.
+- **A CLI for people, scripts and AI agents** (`bin/terrarunner`), with JSON output.
+
+## How it works
+
+```
+ Bitbucket / GitHub / GitLab
+        │ push to the workspace's branch, under its directory
+        ▼
+ ┌──────────── CodePipeline: terrarunner-<workspace> ─────────────┐
+ │ Source ─▶ Plan ─▶ [skipped if no changes]                       │
+ │                   Verify ─▶ Approval ─▶ Apply (saved plan only) │
+ └─────────────────────────────────────────────────────────────────┘
+        │ CodeBuild assumes                     │
+        ▼                                       ▼
+ state role (one S3 key)          plan role / apply role in the target account
+```
+
+There are three CloudFormation templates:
+
+| Template | Where | How many | Creates |
+|---|---|---|---|
+| `core.yaml` | tooling account | once | state, artifact and runner buckets; data and logs KMS keys; log group; SNS topic (optional email and Slack); repository connection |
+| `target-account.yaml` | each target account | once per account (more for different permissions) | `TerraRunnerPlan` (read-only by default) and `TerraRunnerApply` roles |
+| `workspace.yaml` | tooling account | once per workspace | the main pipeline `terrarunner-<ws>`, the check pipeline `terrarunner-<ws>_check`, CodeBuild projects, IAM roles, notification rule, viewer/operator/approver policies |
+
+**A run, step by step:**
+1. **Plan.** Plan records the state's S3 version, runs `plan -detailed-exitcode -out=tfplan`, and saves the plan and lock file as an encrypted artifact. It exports `SUMMARY`, `HAS_CHANGES`, `PLAN_SHA256`, `RUN_OPTIONS`, `RUN_SOURCE` and `BUILD_URL`.
+2. **Apply stage.** If there are changes, the Apply stage runs:
+   - **Verify** checks that the state hasn't changed since the plan.
+   - **Approval** shows the summary, run options, commit and plan hash, with a link to the plan log. A commit that isn't the head of the workspace's branch is flagged (see *Applying another commit*).
+   - **Apply** checks the plan hash and runs `apply tfplan`.
+3. **Stale plans.** Terraform and OpenTofu also refuse a stale saved plan themselves.
+
+Pipelines run in queued mode, so runs never overtake each other.
+
+**Credentials.** The CodeBuild role has no direct access to state or the target account. The runner writes two AWS profiles with `credential_source = EcsContainer`:
+- one for the workspace's state role, used by the backend
+- one for the target role, used by the providers
+
+They refresh themselves, so long applies aren't cut off at an hour. Provider blocks without explicit credentials work unchanged.
+
+**One account or several.** A separate tooling account is recommended, but everything also works in a single account, with the tooling account as the target. Plan and apply still use separate roles. In a single account, keep `ProtectTerraRunner=true` (the default) so the apply role can't modify TerraRunner itself.
+
+## Security model
+
+- **Plan integrity.** Only the approved, hash-pinned saved plan is applied. Run options (`-target`, `-replace`) apply only at plan time, so they can narrow a plan but never change what was approved.
+- **Who can read state.** State and saved plans are readable only by TerraRunner's roles (`role/terrarunner/*`) and the principals in `StateAdminPrincipalArns`, through bucket policies and the KMS key policy. Account admins are included only if you list them.
+- **Per-workspace roles.** Each workspace has its own build roles and a state role limited to its own key. It can also read the state of workspaces listed in `remote_state_read`.
+- **Target roles.** Target roles trust only TerraRunner's build roles from the tooling account, optionally limited to some workspaces with `AllowedWorkspaces`. With `ProtectTerraRunner=true`, the apply role is denied changes to TerraRunner's roles, buckets, keys, pipelines, stacks and `/terrarunner/` SSM variables.
+- **Credentials fail closed.** Terraform/OpenTofu runs with only the target role's credentials. The CodeBuild role's own credentials and instance metadata are hidden from it. A provider that can't use the target role fails with no credentials, instead of planning as the build role in the tooling account. Each run also checks before it starts that the target credentials belong to the target role's account.
+- **Access policies.** Each workspace stack creates three managed policies. None of them grants access to state or saved plans.
+  - `terrarunner-<ws>-viewer`: read runs, plan results and build logs, and the source connection's details (provider and host, for the CLI's `--ref`).
+  - `terrarunner-<ws>-operator`: start runs (with run options or a chosen commit), and start, stop and retry check runs.
+  - `terrarunner-<ws>-approver`: approve or reject applies.
+- **Auto-apply.** Workspaces with `approval: false` apply only plain push-triggered runs by themselves. Runs started by hand, with run options or for another commit, and a new pipeline's first run all wait for approval in the `ManualRunApproval` stage.
+- **Check runs** plan unmerged code. They use a separate build role with a read-only state role and no state lock, and the check pipeline has no apply stage. The code being checked can still read the workspace's variables and anything the read-only plan role can read.
+- **Logs and notifications.** Variable values are never printed. Plan output in logs has sensitive values masked by Terraform/OpenTofu. TerraRunner's own change lists contain only addresses and actions.
+- **The pipeline is part of the trust boundary.** Anyone who can edit a workspace's stack, pipeline or CodeBuild projects effectively has its apply rights. Guard those permissions like the apply role.
+
+Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
+
+## Installation
+
+**Terms:**
+- **Tooling account:** runs the TerraRunner core, all pipelines and the central state. It can be a dedicated account, or one of your existing accounts, such as prod in a dev + prod setup.
+- **Target account:** an account that workspaces plan and apply into. The tooling account can also be a target.
+
+### 0. Prerequisites (once per tooling account)
+
+- Bash, Python 3, `make`, the AWS CLI v2, jq and `cfn-lint`. Docker is used for shellcheck and tflint unless they're installed.
+- **The CodeStar Notifications service-linked role.** CloudFormation's handler for notification rules fails with an unhelpful "Invalid request" if this role doesn't exist yet. An "already exists" error means you can skip this step.
+  ```sh
+  aws iam create-service-linked-role --aws-service-name codestar-notifications.amazonaws.com
+  ```
+- **CodeBuild concurrency.** New accounts often allow only 1 concurrent build. Request an increase to the "Concurrently running builds for Linux/Small environment" quota before onboarding many workspaces.
+
+### 1. Core stack (tooling account)
+
+```sh
+make package
+aws cloudformation deploy --stack-name terrarunner-core \
+  --template-file build/templates/core.yaml \
+  --parameter-overrides StateAdminPrincipalArns=<ARN pattern of your break-glass/admin role> \
+    NotificationEmail=<optional address> \
+    SlackWorkspaceId=<optional> SlackChannelId=<optional>
+```
+
+- **The connection.** Without `ConnectionArn`, the stack creates a connection in **Pending** state. To finish it, go to **Developer Tools → Settings → Connections**, open the connection, choose **Update pending connection**, and install or choose the Bitbucket, GitHub or GitLab app.
+- **Slack.** A Slack admin first adds the Amazon Q Developer app (formerly AWS Chatbot) to the Slack workspace, and the workspace must be authorized in this account's Amazon Q Developer in chat applications console. Then pass its workspace ID and channel ID.
+- **`StateAdminPrincipalArns`.** These principals, plus TerraRunner's own roles, are the only ones that can read or write state and saved plans. Use this list for break-glass repairs such as `terraform untaint` or `state rm`, and for migrating state in.
+
+Then publish the runner bundle and the templates to the core stack's runner bucket. This prints the template URLs and a console quick-create link:
+
+```sh
+make publish
+```
+
+### 2. Target account roles (each target account)
+
+```sh
+aws cloudformation deploy --stack-name terrarunner-target \
+  --template-file build/templates/target-account.yaml --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides ToolingAccountId=<tooling account id> \
+    ApplyPolicyArns=<comma-separated managed policy ARNs>
+```
+
+- The plan role defaults to `ReadOnlyAccess`. The apply role gets only the policies you list.
+- With `ProtectTerraRunner=true` (the default), the apply role can't change TerraRunner itself.
+- For workspaces that need different permissions, deploy another copy with `RoleNameSuffix=<Name>`, and set `plan_role` and `apply_role` in `workspaces.yaml`.
+
+**Admin roles (tooling account only).** The admin workspace creates IAM roles and pipelines. So it gets its own unprotected role pair, limited to the admin workspace:
+
+```sh
+aws cloudformation deploy --stack-name terrarunner-target-admin \
+  --template-file build/templates/target-account.yaml --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides ToolingAccountId=<tooling account id> RoleNameSuffix=Admin \
+    ApplyPolicyArns=arn:aws:iam::aws:policy/AdministratorAccess \
+    ProtectTerraRunner=false AllowedWorkspaces=admin
+```
+
+### 3. Admin workspace (once)
+
+1. Copy [`examples/admin-workspace/`](examples/admin-workspace) into your repository, for example as `terrarunner/admin/`. In `terraform.tfvars`, set `workspace_template_url` to the URL printed by `make publish`, and `repository` (`owner/repo`) and `branch` to the defaults for your workspaces. List your workspaces in `workspaces.yaml` (its header documents every field). Workspace names are lowercase letters, digits and hyphens, at most 30 characters.
+2. Push it to the branch first. A push that *creates* a branch doesn't start file-path-filtered pipelines.
+3. Create the admin workspace's pipeline:
+   ```sh
+   aws cloudformation deploy --stack-name terrarunner-ws-admin \
+     --template-file build/templates/workspace.yaml --capabilities CAPABILITY_NAMED_IAM \
+     --parameter-overrides WorkspaceName=admin Directory=terrarunner/admin \
+       Tool=terraform IacVersion=1.17.3 ApplyRoleName=TerraRunnerApplyAdmin \
+       RepositoryId=<owner>/<repo> Branch=main
+   ```
+4. The pipeline runs once by itself. Approve its plan, and every workspace pipeline is created. Each new pipeline then runs its first plan.
+
+You can also create single workspaces without the admin workspace: deploy `workspace.yaml` once per workspace, as in step 3.
+
+### Workspace code
+
+A workspace's code needs only an empty S3 backend block. The bucket, key, locking, encryption and credentials all come from the pipeline (see [`examples/basic`](examples/basic)):
+
+```hcl
+terraform {
+  backend "s3" {}
+}
+
+provider "aws" {} # region and credentials come from the pipeline
+```
+
+## Day-to-day use
+
+- **Add, change or remove a workspace.** Edit `workspaces.yaml`, merge, then approve the admin plan. Removing a workspace deletes its pipelines and roles. It does **not** destroy the resources it managed, or its state object: destroy those first if that's what you want. Detach its viewer, operator and approver policies from people and roles first: IAM won't delete a policy that is still attached, and the workspace stack's deletion fails.
+- **Uninstalling.** Delete the workspace stacks first (the note above applies), then the `terrarunner-target` stacks in each target account, then the core stack. Empty the artifacts and runner buckets first, every object version included, or the core stack can't delete them. The core stack keeps the state bucket and its KMS key on purpose: delete them yourself once you no longer need the state. KMS waits at least 7 days before deleting a key. A connection you passed in as `ConnectionArn` isn't part of the stack and stays.
+- **Variables.** Parameters under `/terrarunner/<ws>/vars/<name>` become `TF_VAR_<name>`. Parameters under `/terrarunner/<ws>/env/<NAME>` become environment variables, e.g. for provider credentials. Use `SecureString` for secrets. Variables are loaded at plan time and again at apply time, and their values are never printed.
+- **Access.** Attach the workspace's managed policies to people, groups, SSO permission sets or automation roles. People who approve usually get viewer, operator and approver. Scripts and AI agents get viewer and operator only.
+- **Approving.** Approve in the CodePipeline console (the approval links to the plan log), or with `bin/terrarunner approve`. Approvals time out after `approval_timeout_minutes` (default 1 day).
+- **Applying another commit** (a feature branch, a tag or an older commit). Run `bin/terrarunner run <ws> --ref <branch>`, or **Release change** in the console with a source revision override. Such runs always wait for approval, even in auto-apply workspaces.
+  - The main pipeline also fetches the head of the workspace's branch when a run starts. If the run's commit isn't that head, the plan log and the approval message start `Run: ...; NOT THE HEAD OF <branch> (head is <commit>): ...`.
+  - After the apply, state matches that commit, not the branch. The next run from the branch plans to undo the changes, and in an auto-apply workspace it applies that without a person. Merge the change soon, or start a run from the branch to go back.
+  - A push that lands while an older push's run is queued also makes that older run "not the head". The flag means the commit isn't the branch's latest; it doesn't say which branch the commit is on.
+  - For a branch that gets several pushes over a while, you can instead set that workspace's `branch` in `workspaces.yaml`. Its pipelines then follow that branch, and pushes to it start runs (which auto-apply if the workspace has `approval: false`). Set it back after merging.
+- **Checking a branch before merge.** Each workspace's check pipeline `terrarunner-<ws>_check` plans any pushed commit. Start it with `bin/terrarunner check <ws> --ref <branch>`, or in the console with **Release change** and a source revision override.
+- **Targeted runs and replacing resources (run options).** To apply only some of a plan's changes, start the main pipeline by hand with run options:
+  - **Console:** choose **Release change**, then in **Pipeline variables** set `TARGETS` (for `-target`) and/or `REPLACE` (for `-replace`). Use resource addresses separated by spaces or commas, e.g. `module.vpc aws_ssm_parameter.extra["a"]`. Leave a variable as `none` to not use it.
+  - **CLI:** `bin/terrarunner run <ws> --target 'module.vpc'`. With the AWS CLI, use JSON syntax for `--variables`, because the shorthand can't hold quotes.
+  - The plan covers only those resources and what they depend on. The approval message starts with `Run: TARGETED: ...` or `REPLACE: ...`, and apply runs exactly that saved plan.
+  - Values that aren't resource addresses fail the plan. Push-triggered runs never use run options.
+  - Targeting is for exceptional cases (Terraform and OpenTofu both warn about it). After a targeted apply, the next full run shows the remaining changes.
+- **Upgrading TerraRunner.** Run `make publish`, point `workspace_template_url` at the new version, and approve the admin plan, which shows N to change. If `target-account.yaml` changed, update those stacks too, from the local `build/templates/target-account.yaml` as in the install steps: other accounts can't read the template URL in the tooling account's runner bucket.
+- **Changing the branch or repository.** Change `branch` or `repository` in the admin workspace's `terraform.tfvars` (or one workspace's entry in `workspaces.yaml`) and approve the admin plan. Each workspace's pipelines then follow the new branch. Update the admin workspace's own stack with the CLI (its `Branch` and `RepositoryId` parameters), because it doesn't manage itself. Push the admin change to the branch the admin pipeline follows at that moment.
+
+## Command line, scripts and AI agents
+
+TerraRunner has no API of its own: everything is standard AWS (CodePipeline, CodeBuild, CloudWatch Logs). `bin/terrarunner` wraps the calls in a few commands with stable JSON output. It needs bash, the AWS CLI v2 and jq (plus git for `--ref` with a branch or tag name), and it uses your normal credentials (`AWS_PROFILE`, `AWS_REGION`). Add `--json` to any command.
+
+| Command | What it does |
+|---|---|
+| `terrarunner list` | workspace names |
+| `terrarunner status WS` | stages, runs waiting for approval, recent runs |
+| `terrarunner check WS [--ref REF] [--target A]... [--replace A]...` | plan-only run of a pushed commit (default: the branch head); prints the execution id |
+| `terrarunner run WS [--ref REF] [--target A]... [--replace A]...` | real run: plan → approval → apply |
+| `terrarunner wait WS ID [--timeout S]` | waits; exit 0 succeeded, 2 waiting for approval, 1 failed, 3 timed out |
+| `terrarunner show WS ID` | plan summary, run source, plan hash, changes and errors |
+| `terrarunner show WS ID --plan` / `--log` | the plan text / the whole plan build log |
+| `terrarunner approve WS ID --sha HASH [--reject]` | approver only; refuses unless the run's plan hash is `HASH` |
+
+`--ref` takes a full commit SHA, or a branch or tag name. The CLI looks a name up in the workspace's repository with `git ls-remote`, so it gets the pushed commit and works from any directory. It tries the current checkout's remotes for that repository first, then the provider's SSH and HTTPS URLs with your git credentials, and never prompts. A name that is both a branch and a tag is refused.
+
+`show --json` returns:
+
+```json
+{
+  "workspace": "network", "kind": "check", "execution_id": "…", "status": "Succeeded",
+  "plan_status": "Succeeded",
+  "plan": {"SUMMARY": "1 to add, 2 to change, 0 to destroy", "HAS_CHANGES": "true",
+           "PLAN_SHA256": "…", "RUN_OPTIONS": "full plan",
+           "RUN_SOURCE": "commit 01f592d8d254, started by StartPipelineExecution (arn:…)", "BUILD_URL": "…"},
+  "changes": [{"action": "update", "address": "aws_ssm_parameter.extra[\"a\"]"},
+              {"action": "create", "address": "aws_ssm_parameter.extra[\"c d\"]"}],
+  "errors": []
+}
+```
+
+The `action` values are `create`, `update`, `delete`, `replace`, `read`, `move`, `import` and `forget`. Changes carry only addresses and actions, never attribute values.
+
+### AI agents
+
+Give an agent its own IAM role with the **viewer and operator** policies, never approver. Then:
+- the agent can't approve its own changes
+- a run it starts never applies without a person, even in auto-apply workspaces
+- it can't read state or saved plans
+
+A typical agent loop:
+1. Edit the code on a branch and push it. A branch push doesn't start the workspace pipeline.
+2. Run `terrarunner check WS --ref <branch>`, then `terrarunner wait WS <id>`.
+3. Run `terrarunner show WS <id> --json`. Fix any `errors` and check again. Otherwise make sure `changes` touches only what was intended.
+4. Open a pull request with the summary and change list.
+5. After the merge, follow the run with `status` and `wait`, and tell a person when it's waiting for approval (`wait` exits 2).
+
+[`skills/terrarunner/SKILL.md`](skills/terrarunner/SKILL.md) is a Claude Code skill that teaches this loop. Copy the folder into `.claude/skills/` in your infrastructure repository, or into `~/.claude/skills/`, and put `bin/terrarunner` on the agent's `PATH`.
+
+### Without the CLI
+
+Everything the CLI does is a public AWS call:
+- `codepipeline start-pipeline-execution`, using `--variables` (JSON syntax) and `--source-revisions actionName=Source,revisionType=COMMIT_ID,revisionValue=<sha>`
+- `codepipeline get-pipeline-execution`, `get-pipeline-state` and `list-action-executions` (the `Plan` action's `outputVariables`)
+- `codebuild batch-get-builds` for the log location, then `logs get-log-events`
+
+In the build log:
+- the plan text sits between `TERRARUNNER: PLAN BEGIN` and `TERRARUNNER: PLAN END`
+- each change is a `TERRARUNNER: CHANGE <action> <address>` line
+- runner errors start with `TERRARUNNER: ERROR:`
+
+The viewer policy allows `GetLogEvents` on the workspace's own log streams but not `FilterLogEvents`, because that would cover every workspace's logs.
+
+## Migrating from Terraform Cloud
+
+One workspace at a time:
+
+1. **Inventory** the Terraform Cloud workspaces: working directory, VCS branch, Terraform version and variables. Terraform Cloud never returns **sensitive variable values**, so plan to re-enter those as SSM `SecureString` parameters.
+2. **Create the TerraRunner workspace** with approval required (the default). CloudFormation starts a run as soon as it creates the pipeline. That run either fails (the code still has `cloud {}`) or plans against empty state and proposes creating everything. **Never approve a run started before step 4.** Reject it or let it time out.
+3. **Lock the Terraform Cloud workspace.**
+4. **Move the state.**
+   - Replace `cloud {}` with `backend "s3" {}`.
+   - As one of the `StateAdminPrincipalArns`, run `init -migrate-state` with these backend settings:
+     - `bucket=terrarunner-state-<account>-<region>`
+     - `key=<ws>/terraform.tfstate`
+     - `use_lockfile=true`
+     - `encrypt=true`
+
+     Or download the state version and `state push` it.
+   - Keep the downloaded state as a backup.
+5. **Merge.** The run should produce a **no-change plan**, so the Apply stage is skipped. Check that a run actually started: a push that creates a branch doesn't trigger file-path-filtered pipelines. If no run started, start one (`terrarunner run <ws>`).
+6. **Decommission** the Terraform Cloud workspace.
+
+### From your own S3 backends
+
+For code that already plans and applies from a laptop or another CI system with an `s3` backend:
+
+- **Copy the state, don't move it.** Copy each state object to `<ws>/terraform.tfstate` in the TerraRunner state bucket. The original stays as a backup until you cut over. The pipeline passes its own `bucket`, `key` and `region` with `-backend-config`, so a backend block that still names the old bucket works unchanged.
+- **Leave `profile` and `assume_role` out of the provider and backend blocks.** The pipeline supplies the credentials.
+- **State last written by Terraform 0.12** uses legacy provider addresses that Terraform 0.14+ and OpenTofu refuse ("Invalid legacy provider address"). Fix the copy once: `terraform state replace-provider registry.terraform.io/-/aws registry.terraform.io/hashicorp/aws`.
+- **Pin module versions.** An unpinned registry module resolves to its newest release on the pipeline's first `init`, and that release may not work with the provider version your code pins.
+- **A workspace whose directory contains other workspaces** should set `trigger_subdirectories: false`, so changes to the nested workspaces don't start its pipeline.
+- **Start with check runs** (`terrarunner check <ws>`) and expect them to find drift, including changes made in the console that your local plans never showed.
+
+## Known issues
+
+- **Workspace stacks must use templates the Terraform AWS provider can parse.** The admin workspace re-reads each stack's template, and the provider's YAML parser rejects some valid YAML, such as flow mappings with keys like `aws:SourceAccount`. TerraRunner's templates avoid this. If you edit them, run `make lint` and keep IAM conditions in block style.
+- **The provider can't read old templates.** If a stack was ever created from a template the provider can't parse, update that stack once with the CLI to a newly published version, then `untaint` it in the admin state.
+- **The first push to a new branch doesn't start a run.** That's how CodePipeline's file-path filters behave. Start the first run by hand.
+
+## Requirements
+
+- An AWS account. A separate tooling account is recommended, not required.
+- Terraform 1.10+ or OpenTofu 1.10+, for S3 native state locking.
+- To build and publish: bash, Python 3, `make`, the AWS CLI v2, jq and `cfn-lint`. Docker is used for shellcheck and tflint if they aren't installed.
+
+TerraRunner downloads Terraform or OpenTofu inside your account. It doesn't include or redistribute either. Terraform releases after 1.5.7 are under the Business Source License, so check that your use of Terraform fits it. OpenTofu is MPL-2.0.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). For security problems, see [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE) © 2026 Robomakery Inc. DBA Ordinary Experts

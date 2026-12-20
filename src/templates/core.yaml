@@ -1,0 +1,407 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  TerraRunner core (@@VERSION@@): one per installation, in the tooling account.
+  State, plan artifacts, runner bundle, encryption keys, build logs,
+  notifications and the source repository connection.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Source repository }
+        Parameters: [ConnectionArn, ConnectionProviderType]
+      - Label: { default: Access }
+        Parameters: [StateAdminPrincipalArns]
+      - Label: { default: Notifications }
+        Parameters: [NotificationEmail, SlackWorkspaceId, SlackChannelId]
+      - Label: { default: Logs }
+        Parameters: [LogRetentionDays]
+
+Parameters:
+  ConnectionArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Existing CodeConnections connection to use. Leave empty to create one
+      (it starts PENDING: finish the handshake in the console under
+      Developer Tools > Settings > Connections).
+  ConnectionProviderType:
+    Type: String
+    Default: Bitbucket
+    AllowedValues: [Bitbucket, GitHub, GitHubEnterpriseServer, GitLab, GitLabSelfManaged]
+    Description: Provider for a new connection (ignored when ConnectionArn is set).
+  StateAdminPrincipalArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      IAM principal ARN patterns (wildcards allowed) that may read and repair
+      state and plan artifacts directly, besides TerraRunner's own roles. For
+      example an SSO admin role. Everyone else is denied, including account
+      administrators.
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address subscribed to run notifications.
+  SlackWorkspaceId:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. Slack workspace (team) ID already authorized in Amazon Q
+      Developer in chat applications (formerly AWS Chatbot) in this account.
+  SlackChannelId:
+    Type: String
+    Default: ""
+    Description: Optional. Slack channel ID that receives run notifications.
+  LogRetentionDays:
+    Type: Number
+    Default: 365
+    AllowedValues: [30, 60, 90, 180, 365, 400, 545, 731, 1827, 3653]
+
+Conditions:
+  CreateConnection: !Equals [!Ref ConnectionArn, ""]
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+  HasSlack: !And
+    - !Not [!Equals [!Ref SlackWorkspaceId, ""]]
+    - !Not [!Equals [!Ref SlackChannelId, ""]]
+
+Resources:
+  # ---- Encryption ---------------------------------------------------------
+  # Data key: state, plans and artifacts. Only TerraRunner's own roles (IAM
+  # path /terrarunner/) and the named state admins can use it, whatever their
+  # IAM policies say. Account root keeps key administration, not key use.
+  DataKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: TerraRunner state, plans and pipeline artifacts
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: KeyAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action:
+              - kms:Create*
+              - kms:Describe*
+              - kms:Enable*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: "*"
+          - Sid: UseByTerraRunnerAndStateAdmins
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+            Resource: "*"
+            Condition:
+              StringLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Join
+                    - ","
+                    - - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/*"
+                      - !Join [",", !Ref StateAdminPrincipalArns]
+
+  DataKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/terrarunner/data
+      TargetKeyId: !Ref DataKey
+
+  # Logs key: build logs. CloudWatch Logs uses it; readers need kms:Decrypt
+  # through logs (granted by each workspace's viewer policy).
+  LogsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: TerraRunner build logs
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountIAMPolicies
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: kms:*
+            Resource: "*"
+          - Sid: CloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub "logs.${AWS::Region}.amazonaws.com" }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: "*"
+            Condition:
+              ArnLike:
+                kms:EncryptionContext:aws:logs:arn: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/*"
+
+  LogsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/terrarunner/logs
+      TargetKeyId: !Ref LogsKey
+
+  # ---- Buckets ------------------------------------------------------------
+  StateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "terrarunner-state-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: aws:kms, KMSMasterKeyID: !GetAtt DataKey.Arn }
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-state-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 365, NewerNoncurrentVersions: 50 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+      Tags: [{ Key: terrarunner, Value: state }]
+
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt StateBucket.Arn, !Sub "${StateBucket.Arn}/*"]
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: OnlyTerraRunnerAndStateAdminsTouchState
+            Effect: Deny
+            Principal: "*"
+            Action: [s3:GetObject*, s3:PutObject*, s3:DeleteObject*, s3:RestoreObject]
+            Resource: !Sub "${StateBucket.Arn}/*"
+            Condition:
+              StringNotLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Join
+                    - ","
+                    - - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/*"
+                      - !Join [",", !Ref StateAdminPrincipalArns]
+
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "terrarunner-artifacts-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: aws:kms, KMSMasterKeyID: !GetAtt DataKey.Arn }
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # Saved plans contain sensitive values; keep them only as long as a
+          # run can be waiting (the longest approval timeout is 60 days).
+          - Id: expire-plans-and-artifacts
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      Tags: [{ Key: terrarunner, Value: artifacts }]
+
+  ArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt ArtifactBucket.Arn, !Sub "${ArtifactBucket.Arn}/*"]
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: OnlyTerraRunnerAndStateAdminsTouchArtifacts
+            Effect: Deny
+            Principal: "*"
+            Action: [s3:GetObject*, s3:PutObject*, s3:DeleteObject*, s3:RestoreObject]
+            Resource: !Sub "${ArtifactBucket.Arn}/*"
+            Condition:
+              StringNotLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Join
+                    - ","
+                    - - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/*"
+                      - !Join [",", !Ref StateAdminPrincipalArns]
+
+  # Runner bundle and packaged templates, written by `make publish`.
+  RunnerBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "terrarunner-runner-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags: [{ Key: terrarunner, Value: runner }]
+
+  RunnerBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref RunnerBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt RunnerBucket.Arn, !Sub "${RunnerBucket.Arn}/*"]
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ---- Logs ---------------------------------------------------------------
+  # One log group; each workspace writes streams named <workspace>/<build-id>,
+  # so viewer policies can be scoped to a workspace's streams.
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /terrarunner/codebuild
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt LogsKey.Arn
+
+  # ---- Notifications ------------------------------------------------------
+  # Pipeline notification rules publish here: approval needed, run failed,
+  # run succeeded. Messages carry names and links, never plan contents.
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: terrarunner-notifications
+      DisplayName: TerraRunner
+
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CodeStarNotifications
+            Effect: Allow
+            Principal: { Service: codestar-notifications.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # Notifications only: the channel role has no permissions, and the
+  # guardrail caps it at read-only even if someone attaches more later.
+  SlackChannelRole:
+    Type: AWS::IAM::Role
+    Condition: HasSlack
+    Properties:
+      Path: /terrarunner-chat/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: chatbot.amazonaws.com }
+            Action: sts:AssumeRole
+
+  SlackChannel:
+    Type: AWS::Chatbot::SlackChannelConfiguration
+    Condition: HasSlack
+    Properties:
+      ConfigurationName: terrarunner-notifications
+      SlackWorkspaceId: !Ref SlackWorkspaceId
+      SlackChannelId: !Ref SlackChannelId
+      IamRoleArn: !GetAtt SlackChannelRole.Arn
+      GuardrailPolicies: [!Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"]
+      SnsTopicArns: [!Ref NotificationTopic]
+      LoggingLevel: ERROR
+
+  # ---- Source -------------------------------------------------------------
+  Connection:
+    Type: AWS::CodeStarConnections::Connection
+    Condition: CreateConnection
+    Properties:
+      ConnectionName: terrarunner
+      ProviderType: !Ref ConnectionProviderType
+
+Outputs:
+  Version:
+    Value: "@@VERSION@@"
+  StateBucket:
+    Value: !Ref StateBucket
+    Export: { Name: !Sub "${AWS::StackName}-StateBucket" }
+  ArtifactBucket:
+    Value: !Ref ArtifactBucket
+    Export: { Name: !Sub "${AWS::StackName}-ArtifactBucket" }
+  RunnerBucket:
+    Value: !Ref RunnerBucket
+    Export: { Name: !Sub "${AWS::StackName}-RunnerBucket" }
+  DataKeyArn:
+    Value: !GetAtt DataKey.Arn
+    Export: { Name: !Sub "${AWS::StackName}-DataKeyArn" }
+  LogsKeyArn:
+    Value: !GetAtt LogsKey.Arn
+    Export: { Name: !Sub "${AWS::StackName}-LogsKeyArn" }
+  LogGroup:
+    Value: !Ref LogGroup
+    Export: { Name: !Sub "${AWS::StackName}-LogGroup" }
+  LogGroupArn:
+    Value: !GetAtt LogGroup.Arn
+    Export: { Name: !Sub "${AWS::StackName}-LogGroupArn" }
+  NotificationTopicArn:
+    Value: !Ref NotificationTopic
+    Export: { Name: !Sub "${AWS::StackName}-NotificationTopicArn" }
+  ConnectionArn:
+    Value: !If [CreateConnection, !Ref Connection, !Ref ConnectionArn]
+    Export: { Name: !Sub "${AWS::StackName}-ConnectionArn" }
