@@ -3,7 +3,7 @@
 #   make package        build/runner.zip + build/templates/*.yaml
 #   make lint           cfn-lint, shellcheck, tflint (shellcheck and tflint run in Docker
 #                       unless installed locally)
-#   make publish        upload the runner and templates to the core stack's runner bucket
+#   make publish        upload the runner, templates and CLI (for CI) to the core stack's runner bucket
 #   make urls           print template URLs and console quick-create links
 #
 # AWS commands use the usual AWS_PROFILE / AWS_REGION environment variables.
@@ -18,7 +18,8 @@ VERSION ?= $(shell cat VERSION)$(if $(GIT_SHA),+$(GIT_SHA),-dev)$(if $(GIT_DIRTY
 
 SHELLCHECK ?= $(if $(shell command -v shellcheck),shellcheck,docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.10.0)
 TFLINT ?= $(if $(shell command -v tflint),tflint,docker run --rm -v "$(CURDIR)":/data -w /data ghcr.io/terraform-linters/tflint:v0.55.1)
-SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh bin/terrarunner
+SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh bin/terrarunner bin/terrarunner-pr-check
+CLI := bin/terrarunner bin/terrarunner-pr-check
 
 .PHONY: package lint lint-cfn lint-sh lint-tf publish urls clean version
 
@@ -49,13 +50,16 @@ publish: package
 	for t in build/templates/*.yaml; do \
 	  aws s3 cp --only-show-errors "$$t" "s3://$$bucket/templates/$(VERSION)/$$(basename "$$t")"; \
 	done; \
+	for c in $(CLI); do \
+	  aws s3 cp --only-show-errors "$$c" "s3://$$bucket/cli/$(VERSION)/$$(basename "$$c")"; \
+	done; \
 	echo "published $(VERSION) to s3://$$bucket"; \
 	$(MAKE) --no-print-directory urls
 
 urls:
 	@bucket="$(runner_bucket)"; region="$$(aws configure get region || echo "$${AWS_REGION:-}")"; \
 	base="https://$$bucket.s3.$$region.amazonaws.com/templates/$(VERSION)"; \
-	for t in core target-account workspace; do echo "$$t: $$base/$$t.yaml"; done; \
+	for t in core target-account workspace ci-access; do echo "$$t: $$base/$$t.yaml"; done; \
 	echo "workspace quick-create: https://$$region.console.aws.amazon.com/cloudformation/home?region=$$region#/stacks/quickcreate?templateURL=$$base/workspace.yaml&stackName=terrarunner-ws-"
 
 clean:

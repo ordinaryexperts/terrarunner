@@ -12,6 +12,7 @@
 #   terrarunner wait WS EXECUTION_ID [--timeout SECONDS]
 #   terrarunner show WS EXECUTION_ID [--plan | --log]
 #   terrarunner approve WS EXECUTION_ID --sha PLAN_SHA256 [--reject] [--comment TEXT]
+#   terrarunner affected [--repo OWNER/REPO] FILE... | -
 #
 # Add --json to any command for machine-readable output.
 #
@@ -26,6 +27,11 @@
 #   show    plan result and the list of changes (addresses and actions only);
 #           --plan prints the plan text, --log the whole build log.
 #   approve approves only if the run's plan hash is the one you reviewed.
+#   affected  the workspaces whose push trigger matches any of the changed
+#           files (paths from the repository root; - reads them from stdin),
+#           using each pipeline's own file filters. --repo keeps only the
+#           workspaces that use that repository. Workspaces you can't read
+#           are skipped, with a note on stderr.
 set -euo pipefail
 
 die() { echo "terrarunner: $*" >&2; exit 1; }
@@ -346,6 +352,47 @@ case "$cmd" in
       --result "$(jq -cn --arg s "${comment:-$result via terrarunner CLI}" --arg r "$result" '{summary: $s, status: $r}')" >/dev/null
     if $json; then jq -n --arg ex "$ex" --arg r "$result" --arg sha "$sha" '{execution_id: $ex, result: $r, plan_sha256: $sha}'
     else echo "$result $ex (plan $sha)"; fi
+    ;;
+
+  affected)
+    repo="" files=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo) repo="${2:?--repo needs OWNER/REPO}"; shift 2 ;;
+        -) mapfile -t -O "${#files[@]}" files; shift ;;
+        -*) die "unknown option $1" ;;
+        *) files+=("$1"); shift ;;
+      esac
+    done
+    files_json="$(printf '%s\n' "${files[@]}" | jq -Rn '[inputs | select(. != "")]')"
+    found="[]"
+    while read -r ws; do
+      if ! def="$(aws codepipeline get-pipeline --name "$(main_pipeline "$ws")" --output json 2>&1)"; then
+        echo "terrarunner: skipping $ws: $(tail -n1 <<<"$def")" >&2
+        continue
+      fi
+      # CodePipeline file filters: ** matches across directories, * and ?
+      # within one path segment. No filter means every file.
+      found="$(jq -c --arg ws "$ws" --arg repo "$repo" --argjson files "$files_json" --argjson found "$found" '
+        def re: "^" + (split("**") | map(split("*") | map(split("?")
+          | map(gsub("(?<c>[.+()\\[\\]{}^$|\\\\])"; "\\\(.c)")) | join("[^/]"))
+          | join("[^/]*")) | join(".*")) + "$";
+        def matches($globs): . as $f | any($globs[]; . as $g | $f | test($g | re));
+        ([.pipeline.stages[].actions[] | select(.name == "Source")][0].configuration.FullRepositoryId // "")
+          as $r
+        | [.pipeline.triggers[]?.gitConfiguration.push[]?] as $push
+        | if ($repo != "" and ($r | ascii_downcase) != ($repo | ascii_downcase)) or ($push | length) == 0
+          then $found
+          else [$files[] | select(. as $f | any($push[];
+                  ((.filePaths.includes // []) as $inc | ($inc | length) == 0 or ($f | matches($inc)))
+                  and ((.filePaths.excludes // []) as $exc | ($exc | length) == 0 or ($f | matches($exc) | not))))]
+            as $hit
+            | if ($hit | length) > 0 then $found + [{workspace: $ws, repository: $r, files: $hit}] else $found end
+          end' <<<"$def")"
+    done < <(aws codepipeline list-pipelines --output json |
+      jq -r '.pipelines[].name | select(startswith("terrarunner-") and (endswith("_check") | not))
+             | ltrimstr("terrarunner-")')
+    if $json; then echo "$found"; else jq -r '.[].workspace' <<<"$found"; fi
     ;;
 
   help) usage ;;

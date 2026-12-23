@@ -1,0 +1,199 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  TerraRunner @@VERSION@@ CI access: a role that a repository's pull-request
+  pipelines (Bitbucket Pipelines or GitHub Actions) assume through OpenID
+  Connect to run terrarunner-pr-check. It can read and start check pipelines
+  (plan only) for the matching workspaces, and nothing else: no real runs, no
+  approvals, no state. Deploy in the tooling account, once per repository.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Repository }
+        Parameters: [Provider, GitHubRepository, BitbucketWorkspace, BitbucketWorkspaceUuid, BitbucketRepositoryUuid]
+      - Label: { default: Access }
+        Parameters: [WorkspacePattern, RoleName, CreateOidcProvider, CoreStackName]
+
+Parameters:
+  Provider:
+    Type: String
+    AllowedValues: [Bitbucket, GitHub]
+  GitHubRepository:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    Description: GitHub only. The repository, as owner/repo.
+  BitbucketWorkspace:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[a-z0-9_-]+$"
+    Description: Bitbucket only. The workspace ID (slug) from the repository URL.
+  BitbucketWorkspaceUuid:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[0-9a-f-]{36}$"
+    Description: >-
+      Bitbucket only. The workspace UUID, without braces: the end of the
+      Audience under Repository settings > Pipelines > OpenID Connect.
+  BitbucketRepositoryUuid:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[0-9a-f-]{36}$"
+    Description: >-
+      Bitbucket only. The repository UUID, without braces (Repository
+      settings > Pipelines > OpenID Connect).
+  WorkspacePattern:
+    Type: String
+    Default: "*"
+    AllowedPattern: "^[a-z0-9*-]{1,30}$"
+    Description: >-
+      Workspaces this repository's CI may check: a name, or a pattern with *
+      such as payments-*. The default allows every workspace.
+  RoleName:
+    Type: String
+    Default: terrarunner-ci
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]{1,64}$"
+  CreateOidcProvider:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: >-
+      An account has one OIDC provider per issuer. Set false if this account
+      already has one for GitHub Actions (token.actions.githubusercontent.com)
+      or for this Bitbucket workspace, for example from another stack.
+  CoreStackName:
+    Type: String
+    Default: terrarunner-core
+
+Conditions:
+  GitHub: !Equals [!Ref Provider, GitHub]
+  CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Rules:
+  GitHubSettings:
+    RuleCondition: !Equals [!Ref Provider, GitHub]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref GitHubRepository, ""]]
+        AssertDescription: GitHubRepository is required for GitHub.
+  BitbucketSettings:
+    RuleCondition: !Equals [!Ref Provider, Bitbucket]
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref BitbucketWorkspace, ""]]
+          - !Not [!Equals [!Ref BitbucketWorkspaceUuid, ""]]
+          - !Not [!Equals [!Ref BitbucketRepositoryUuid, ""]]
+        AssertDescription: BitbucketWorkspace, BitbucketWorkspaceUuid and BitbucketRepositoryUuid are required for Bitbucket.
+
+Resources:
+  OidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: !If
+        - GitHub
+        - https://token.actions.githubusercontent.com
+        - !Sub "https://api.bitbucket.org/2.0/workspaces/${BitbucketWorkspace}/pipelines-config/identity/oidc"
+      ClientIdList:
+        - !If [GitHub, sts.amazonaws.com, !Sub "ari:cloud:bitbucket::workspace/${BitbucketWorkspaceUuid}"]
+
+  # Only this repository's pull-request jobs: GitHub's subject for a
+  # pull_request event (in the classic repo:owner/repo form, or the immutable
+  # repo:owner@<id>/repo@<id> form that newer repositories use), or any step
+  # of this Bitbucket repository. The policy is a string because the condition
+  # keys contain the issuer.
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Path: /terrarunner-ci/
+      Description: TerraRunner CI access (check pipelines only)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument: !If
+        - GitHub
+        - !Sub
+          - |
+            {"Version": "2012-10-17", "Statement": [{
+              "Effect": "Allow",
+              "Principal": {"Federated": "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/${Issuer}"},
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {"${Issuer}:aud": "sts.amazonaws.com"},
+                "StringLike": {"${Issuer}:sub": [
+                  "repo:${GitHubRepository}:pull_request",
+                  "repo:${Owner}@*/${Repo}@*:pull_request"]}}}]}
+          - Issuer: token.actions.githubusercontent.com
+            Owner: !Select [0, !Split ["/", !Ref GitHubRepository]]
+            Repo: !Select [1, !Split ["/", !Ref GitHubRepository]]
+        - !Sub
+          - |
+            {"Version": "2012-10-17", "Statement": [{
+              "Effect": "Allow",
+              "Principal": {"Federated": "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/${Issuer}"},
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {"${Issuer}:aud": "ari:cloud:bitbucket::workspace/${BitbucketWorkspaceUuid}"},
+                "StringLike": {"${Issuer}:sub": "{${BitbucketRepositoryUuid}}:*"}}}]}
+          - Issuer: !Sub "api.bitbucket.org/2.0/workspaces/${BitbucketWorkspace}/pipelines-config/identity/oidc"
+      Policies:
+        - PolicyName: check-pipelines
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListPipelines
+                Effect: Allow
+                Action: codepipeline:ListPipelines
+                Resource: "*"
+              - Sid: ReadPipelines
+                # Main pipelines too: their file filters say which workspaces
+                # a change affects.
+                Effect: Allow
+                Action: [codepipeline:GetPipeline, codepipeline:GetPipelineState, codepipeline:GetPipelineExecution, codepipeline:ListActionExecutions, codepipeline:ListPipelineExecutions]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}"
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}/*"
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}_check"
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}_check/*"
+              - Sid: Checks
+                Effect: Allow
+                Action: [codepipeline:StartPipelineExecution, codepipeline:StopPipelineExecution]
+                Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}_check"
+              - Sid: CheckBuilds
+                Effect: Allow
+                Action: codebuild:BatchGetBuilds
+                Resource: !Sub "arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/terrarunner-${WorkspacePattern}_check"
+              - Sid: Logs
+                Effect: Allow
+                Action: logs:GetLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspacePattern}/*"
+              - Sid: LogsKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-LogsKeyArn" }
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "logs.${AWS::Region}.amazonaws.com"
+              - Sid: Cli
+                # The CLI and terrarunner-pr-check, as published with make publish.
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/cli/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" }
+              - Sid: CliList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" }
+                Condition:
+                  StringLike:
+                    s3:prefix: cli/*
+      Tags: [{ Key: terrarunner, Value: ci }]
+
+Outputs:
+  Version: { Value: "@@VERSION@@" }
+  RoleArn: { Value: !GetAtt Role.Arn }
+  CliLocation:
+    Description: Copy this folder into the CI job (aws s3 cp --recursive).
+    # The core stack's runner bucket name (fixed by core.yaml).
+    Value: !Sub "s3://terrarunner-runner-${AWS::AccountId}-${AWS::Region}/cli/@@VERSION@@/"

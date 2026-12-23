@@ -15,12 +15,13 @@ Phase 1 (foundations) is implemented and tested in a single-account sandbox inst
 
 ## Layout
 
-- `src/templates/`: `core.yaml` (one per installation), `target-account.yaml` (each target account), `workspace.yaml` (one stack per workspace).
+- `src/templates/`: `core.yaml` (one per installation), `target-account.yaml` (each target account), `workspace.yaml` (one stack per workspace), `ci-access.yaml` (an OIDC role for one repository's pull-request CI, check pipelines only).
 - `src/buildspecs/`: put inline into `workspace.yaml` by `tools/package.py`.
 - `src/scripts/`: `terrarunner.sh` (plan/verify/apply runner) and `install-iac.sh` (verified Terraform/OpenTofu install). Shipped as a runner bundle pinned by SHA-256.
 - `src/keys/`: pinned HashiCorp and OpenTofu release-signing keys.
 - `examples/`: `basic` and `admin-workspace` (the `workspaces.yaml`-driven admin workspace).
 - `bin/terrarunner`: client CLI (runs on the user's machine; AWS CLI and jq), documented in the README. `skills/terrarunner/`: Claude Code skill for agents using it.
+- `bin/terrarunner-pr-check`: plans a pull request's affected workspaces from CI and reports on the pull request (Bitbucket Code Insights or a GitHub comment). `make publish` uploads both scripts to `s3://<runner bucket>/cli/<version>/`. `examples/ci/` has the Bitbucket Pipelines and GitHub Actions files.
 - Each workspace stack has a main pipeline `terrarunner-<ws>` and a check (plan-only) pipeline `terrarunner-<ws>_check`, plus viewer, operator and approver policies.
 
 Template rules learned the hard way:

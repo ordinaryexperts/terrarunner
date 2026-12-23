@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# terrarunner-pr-check: plan a pull request in TerraRunner's check pipelines
+# and report the results on the pull request. Runs in CI (Bitbucket Pipelines
+# or GitHub Actions) with AWS credentials for a role made by ci-access.yaml,
+# next to the terrarunner CLI. It finds the workspaces whose files the pull
+# request changes, starts a plan-only check of the pull request's commit in
+# each, waits, and reports. Nothing is ever applied.
+#
+#   terrarunner-pr-check [--base REF] [--head SHA] [--repo OWNER/REPO]
+#                        [--report bitbucket|github|none] [--timeout SECONDS]
+#
+# In a Bitbucket pull-request pipeline or a GitHub pull_request workflow, the
+# defaults come from the CI environment. Elsewhere give --base, --head and
+# --repo. Needs git (with the base and head commits fetched), the AWS CLI v2,
+# jq, curl for Bitbucket reports and gh for GitHub comments.
+#
+# Exit status: 0 when every plan succeeded (or no workspace is affected), 1
+# when a plan failed, timed out or couldn't start.
+set -euo pipefail
+
+die() { echo "terrarunner-pr-check: $*" >&2; exit 1; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+tr="${TERRARUNNER:-$here/terrarunner}"
+[[ -x "$tr" ]] || die "can't find the terrarunner CLI next to this script (or set TERRARUNNER)"
+export AWS_PAGER=""
+
+base="" head="" repo="" report="" pr="" timeout=1800
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --base) base="${2:?}"; shift 2 ;;
+    --head) head="${2:?}"; shift 2 ;;
+    --repo) repo="${2:?}"; shift 2 ;;
+    --report) report="${2:?}"; shift 2 ;;
+    --timeout) timeout="${2:?}"; shift 2 ;;
+    -h | --help) usage ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+
+# ---- What to compare, from the CI environment --------------------------------
+if [[ -n "${BITBUCKET_PR_ID:-}" ]]; then
+  # Bitbucket merges the destination into the clone before the step runs, so
+  # HEAD is a local merge commit; BITBUCKET_COMMIT is the pushed one.
+  dest="${BITBUCKET_PR_DESTINATION_BRANCH:?}"
+  git fetch --quiet --no-tags origin "+refs/heads/$dest:refs/remotes/origin/$dest"
+  base="${base:-origin/$dest}"
+  head="${head:-${BITBUCKET_COMMIT:?}}"
+  repo="${repo:-${BITBUCKET_REPO_FULL_NAME:?}}"
+  report="${report:-bitbucket}"
+  pr="$BITBUCKET_PR_ID"
+elif [[ "${GITHUB_EVENT_NAME:-}" == pull_request* ]]; then
+  event="${GITHUB_EVENT_PATH:?}"
+  [[ "$(jq -r '.pull_request.head.repo.full_name' "$event")" == "${GITHUB_REPOSITORY:?}" ]] ||
+    die "pull requests from forks are not planned: their commits aren't in this repository"
+  base="${base:-$(jq -r '.pull_request.base.sha' "$event")}"
+  head="${head:-$(jq -r '.pull_request.head.sha' "$event")}"
+  repo="${repo:-$GITHUB_REPOSITORY}"
+  report="${report:-github}"
+  pr="$(jq -r '.pull_request.number' "$event")"
+fi
+[[ -n "$base" && -n "$head" && -n "$repo" ]] || die "give --base, --head and --repo outside Bitbucket or GitHub pull requests"
+report="${report:-none}"
+head="$(git rev-parse --verify "$head^{commit}")" || die "commit $head isn't in this clone (fetch the full history)"
+git rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "base $base isn't in this clone (fetch the full history)"
+
+# ---- Plan every affected workspace -------------------------------------------
+# Deleted and renamed files count at their old paths too (--no-renames).
+affected="$(git diff --name-only --no-renames "$base...$head" | "$tr" affected --json --repo "$repo" -)"
+mapfile -t workspaces < <(jq -r '.[].workspace' <<<"$affected")
+echo "commit $head: ${#workspaces[@]} workspace(s) affected${workspaces[*]:+: ${workspaces[*]}}"
+
+declare -A ids=()
+for ws in "${workspaces[@]}"; do
+  if started="$("$tr" check "$ws" --ref "$head" --json 2>&1)"; then
+    ids[$ws]="$(jq -r .execution_id <<<"$started")"
+    echo "$ws: started check ${ids[$ws]}"
+  else
+    echo "$ws: couldn't start a check: $started" >&2
+    ids[$ws]=""
+  fi
+done
+
+results="[]"
+for ws in "${workspaces[@]}"; do
+  id="${ids[$ws]}"
+  if [[ -z "$id" ]]; then
+    r="$(jq -n --arg ws "$ws" '{workspace: $ws, status: "NotStarted", errors: ["the check could not be started"], changes: []}')"
+  else
+    err="$(mktemp)"
+    st="$("$tr" wait "$ws" "$id" --timeout "$timeout" 2>"$err")" || true
+    if r="$("$tr" show "$ws" "$id" --json 2>>"$err")"; then
+      r="$(jq --arg st "$st" '.status = (if $st == "TimedOut" then "TimedOut" else .status end)' <<<"$r")"
+    else
+      r="$(jq -n --arg ws "$ws" --arg id "$id" --arg e "$(tail -n 2 "$err" | tr '\n' ' ')" \
+        '{workspace: $ws, execution_id: $id, status: "Unknown", errors: ["could not read the result: \($e)"], changes: []}')"
+    fi
+    [[ -s "$err" ]] && sed "s/^/$ws: /" "$err" >&2
+    rm -f "$err"
+  fi
+  results="$(jq -c --argjson r "$r" '. + [$r]' <<<"$results")"
+  echo "$ws: $(jq -r '"\(.status // "-"): \(.plan.SUMMARY // (.errors[:3] | join("; ")))"' <<<"$r")"
+done
+results="$(jq -c '[.[] | .ok = (.status == "Succeeded" and (.errors | length) == 0)]' <<<"$results")"
+failed="$(jq '[.[] | select(.ok | not)] | length' <<<"$results")"
+
+# ---- Report ------------------------------------------------------------------
+short="${head:0:12}"
+markdown() {
+  jq -r --arg sha "$short" '
+    def changes: if (.changes | length) == 0 then empty else
+      (.changes[:40][] | (if .action == "delete" or .action == "replace" then "  - **`\(.action)`** \(.address)" else "  - `\(.action)` \(.address)" end)),
+      (if (.changes | length) > 40 then "  - … and \((.changes | length) - 40) more" else empty end) end;
+    "### TerraRunner plans for `\($sha)`", "",
+    (if length == 0 then "No TerraRunner workspace uses the files this pull request changes." else
+      (.[] | "- **\(.workspace)**: " + (if .ok then (.plan.SUMMARY // "plan succeeded") else
+          "**plan \(.status // "failed")**" + (if (.errors | length) > 0 then ": \(.errors[:3] | join("; "))" else "" end) end)
+        + (if .execution_id then " (check `\(.execution_id)`" + (if .plan.PLAN_SHA256 then ", plan sha256 `\(.plan.PLAN_SHA256[:12])…`" else "" end) + ")" else "" end),
+        changes),
+      "", "Plan-only checks: nothing was applied. Read a plan with `terrarunner show <workspace> <check id> --plan`." end)
+  ' <<<"$results"
+}
+
+bitbucket_report() {
+  local proxy=http://localhost:29418 api="http://api.bitbucket.org/2.0/repositories/$repo/commit/$head/reports"
+  local i n body
+  n="$(jq length <<<"$results")"
+  for ((i = 0; i < n; i++)); do
+    body="$(jq -c --argjson i "$i" '.[$i] as $r | ($r.plan.SUMMARY // "") as $s
+      | ($s | capture("(?<a>[0-9]+) to add, (?<c>[0-9]+) to change, (?<d>[0-9]+) to destroy") // {})
+        as $n | {
+        title: "TerraRunner: \($r.workspace)",
+        reporter: "TerraRunner",
+        report_type: "TEST",
+        result: (if $r.ok then "PASSED" else "FAILED" end),
+        details: ((if $r.ok then ($s | if . == "" then "Plan succeeded." else "Plan: \(.)." end)
+                   else "Plan \($r.status // "failed"). \($r.errors | join(" "))" end)
+                  + (if ($r.changes | length) > 0 then " Changes: " + ([$r.changes[] | "\(.action) \(.address)"] | join(", ")) + "." else "" end)
+                  + " Nothing was applied." | .[:1900]),
+        data: ([
+          (if $n.a then {title: "To add", type: "NUMBER", value: ($n.a | tonumber)} else empty end),
+          (if $n.c then {title: "To change", type: "NUMBER", value: ($n.c | tonumber)} else empty end),
+          (if $n.d then {title: "To destroy", type: "NUMBER", value: ($n.d | tonumber)} else empty end),
+          (if $r.execution_id then {title: "Check run", type: "TEXT", value: $r.execution_id} else empty end),
+          (if $r.plan.PLAN_SHA256 then {title: "Plan SHA-256", type: "TEXT", value: $r.plan.PLAN_SHA256} else empty end)
+        ])
+      } + (if $r.plan.BUILD_URL then {link: $r.plan.BUILD_URL} else {} end)' <<<"$results")"
+    curl -fsS --proxy "$proxy" -X PUT -H 'Content-Type: application/json' \
+      "$api/terrarunner-$(jq -r --argjson i "$i" '.[$i].workspace' <<<"$results")" -d "$body" >/dev/null ||
+      echo "terrarunner-pr-check: couldn't post the Code Insights report" >&2
+  done
+}
+
+github_comment() {
+  local marker="<!-- terrarunner-pr-check -->" body existing
+  body="$marker"$'\n'"$(markdown)"
+  [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && markdown >>"$GITHUB_STEP_SUMMARY"
+  existing="$(gh api --paginate "repos/$repo/issues/$pr/comments" \
+    --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | tail -n1)" || existing=""
+  if [[ -n "$existing" ]]; then
+    gh api -X PATCH "repos/$repo/issues/comments/$existing" -f body="$body" >/dev/null
+  elif [[ "$(jq length <<<"$results")" -gt 0 ]]; then
+    gh api -X POST "repos/$repo/issues/$pr/comments" -f body="$body" >/dev/null
+  fi || echo "terrarunner-pr-check: couldn't post the pull request comment" >&2
+}
+
+case "$report" in
+  bitbucket) bitbucket_report ;;
+  github) github_comment ;;
+  none) ;;
+  *) die "unknown --report $report" ;;
+esac
+markdown
+[[ "$failed" -eq 0 ]]

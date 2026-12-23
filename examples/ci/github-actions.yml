@@ -1,0 +1,50 @@
+# TerraRunner plans on pull requests, for GitHub Actions.
+# Save as .github/workflows/terrarunner.yml.
+#
+# Plans every workspace a pull request changes, in TerraRunner's check
+# pipelines (plan only), and keeps one comment on the pull request up to date
+# with the results. The job fails if a plan fails. Pull requests from forks
+# are skipped: GitHub gives them no OIDC token, and their commits aren't in
+# the repository TerraRunner reads.
+#
+# Before using it: deploy ci-access.yaml for this repository (see the README)
+# and set the three values below from its outputs.
+name: TerraRunner plans
+
+on:
+  pull_request:
+
+permissions:
+  id-token: write # AWS credentials through OIDC
+  contents: read
+  pull-requests: write # the results comment
+
+concurrency:
+  group: terrarunner-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: us-west-2
+  AWS_ROLE_ARN: arn:aws:iam::111122223333:role/terrarunner-ci/terrarunner-ci
+  TERRARUNNER_CLI: s3://terrarunner-runner-111122223333-us-west-2/cli/0.1.0/
+
+jobs:
+  plans:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Plan the changed workspaces
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          aws s3 cp --recursive --only-show-errors "$TERRARUNNER_CLI" "$RUNNER_TEMP/terrarunner/"
+          chmod +x "$RUNNER_TEMP"/terrarunner/*
+          "$RUNNER_TEMP/terrarunner/terrarunner-pr-check"

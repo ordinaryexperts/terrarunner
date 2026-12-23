@@ -16,6 +16,7 @@ It's in the same space as tools like Atlantis, but has nothing to host. Moving w
 - [Installation](#installation)
 - [Day-to-day use](#day-to-day-use)
 - [Multi-team installs](#multi-team-installs)
+- [Applying before merge](#applying-before-merge)
 - [Command line, scripts and AI agents](#command-line-scripts-and-ai-agents)
 - [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)
 - [Known issues](#known-issues)
@@ -33,6 +34,7 @@ It's in the same space as tools like Atlantis, but has nothing to host. Moving w
 - **Optional auto-apply** for non-production workspaces. Only push-triggered full runs apply without a person.
 - **Run options.** Start a run with `-target` or `-replace` addresses. You still get approval and plan pinning.
 - **Check pipelines.** Plan any pushed commit, e.g. a feature branch before merge. They have read-only state access and no apply stage.
+- **Pull-request plans in CI.** Bitbucket Pipelines or GitHub Actions plan every workspace a pull request changes and report the results on the pull request, through an OIDC role that can only run checks.
 - **Variables and secrets** come from SSM Parameter Store.
 - **Notifications** by email or Slack through SNS.
 - **The admin workspace.** Manage all workspaces from one `workspaces.yaml` that TerraRunner itself plans and applies.
@@ -91,7 +93,7 @@ They refresh themselves, so long applies aren't cut off at an hour. Provider blo
   - `terrarunner-<ws>-operator`: start runs (with run options or a chosen commit), and start, stop and retry check runs.
   - `terrarunner-<ws>-approver`: approve or reject applies.
 - **Auto-apply.** Workspaces with `approval: false` apply only plain push-triggered runs by themselves. Runs started by hand, with run options or for another commit, and a new pipeline's first run all wait for approval in the `ManualRunApproval` stage.
-- **Check runs** plan unmerged code. They use a separate build role with a read-only state role and no state lock, and the check pipeline has no apply stage. The code being checked can still read the workspace's variables and anything the read-only plan role can read.
+- **Check runs** plan unmerged code. They use a separate build role with a read-only state role and no state lock, and the check pipeline has no apply stage. The code being checked can still read the workspace's variables and anything the read-only plan role can read. So anyone who can start a check (the operator policy, or a CI role from `ci-access.yaml`, which anyone who can open a pull request can use) can read that too. Give the plan role only what plans need, and use `WorkspacePattern` to keep a repository's CI to its own workspaces.
 - **Logs and notifications.** Variable values are never printed. Plan output in logs has sensitive values masked by Terraform/OpenTofu. TerraRunner's own change lists contain only addresses and actions.
 - **The pipeline is part of the trust boundary.** Anyone who can edit a workspace's stack, pipeline or CodeBuild projects effectively has its apply rights. Guard those permissions like the apply role.
 - **So are the workspace's variables.** Variables are loaded at plan time and again at apply time, because providers configured from `env/` variables need them. Apply refuses to run if any variable under `/terrarunner/<ws>/` changed since the plan (the plan artifact keeps a fingerprint of them), so a change after approval can't reach the apply. A change made before the plan still applies with it, though, and the approver doesn't see variable values. The runner refuses `AWS_*`, `TF_*`, `CODEBUILD_*`, `PATH` and `HOME` in `env/`, but other environment variables can still change how a run behaves, e.g. another provider's credentials, a proxy, or settings read by git or the shell. So anyone who can write SSM parameters under `/terrarunner/<ws>/` effectively has the workspace's apply rights: grant that write access as you would the approver policy.
@@ -295,6 +297,46 @@ Each workspace creates 6 IAM roles, 3 managed policies, 2 pipelines and 1 stack 
 
 You can also give each team or business unit its own installation in its own tooling account, with target accounts that trust only that account. Teams are then fully independent, including quotas and upgrades. But each installation needs its own core stack and connection, and whoever administers a tooling account can change its pipelines and skip their approvals. Use separate installations when teams need that independence. Keep one shared installation, run by a platform team, when a central group must keep control of production approvals.
 
+## Applying before merge
+
+By default a change is merged first, and the run on the workspace's branch applies it. Some teams apply from the feature branch instead, and merge only after the apply succeeds. When an apply fails even though its plan looked right, the fix goes on the same branch, so the main branch doesn't need a series of follow-up hotfixes, and it only ever receives code that has applied.
+
+**Today** you can apply a branch with `terrarunner run <ws> --ref <branch>` (see *Applying another commit* in [Day-to-day use](#day-to-day-use)), but nothing makes it safe as a routine workflow:
+
+- **Branches can undo each other.** While branch A is applied but not merged, a run from branch B, or from the main branch, plans to undo A's changes. In an auto-apply workspace a push to the main branch applies that without a person.
+- **Nothing checks that the branch is up to date.** If B was branched before A merged and wasn't rebased, applying B undoes A even after A has merged.
+- **An applied branch can be abandoned**, leaving state and the main branch different with no end date.
+
+### Planned: `apply_before_merge` workspaces
+
+Not available yet. This is the intended design; feedback is welcome in an issue.
+
+Set `apply_before_merge: true` on a workspace in `workspaces.yaml`. The workflow is then:
+
+1. Push a branch. Optionally plan it with `terrarunner check <ws> --ref <branch>`.
+2. `terrarunner run <ws> --ref <branch>`: plan, approval, apply, as for any run.
+3. If the apply fails, push a fix to the same branch and run again.
+4. Merge. The run that the merge starts on the workspace's branch should plan no changes. That confirms state matches the main branch, and unlocks the workspace.
+
+The pipeline enforces these rules:
+
+- **Up to date.** A run from another branch is refused at plan time unless its commit contains the head of the workspace's branch ("merge or rebase `<branch>` into it first").
+- **Locked after a branch apply.** A successful apply from branch X locks the workspace to X. While it's locked:
+  - more runs from X can apply (fixing forward)
+  - runs from any other branch are refused at plan time, with the lock's branch and commit (use the check pipeline to plan them)
+  - runs from the workspace's branch that plan changes are refused, because they would undo X
+- **Unlocked by the merge.** A run from the workspace's branch that plans no changes removes the lock.
+- **No auto-apply.** `apply_before_merge` workspaces always require approval. Runs from the workspace's branch normally have nothing to apply. When they do (say a change was merged without a branch apply), they wait for approval like any other run.
+- **Abandoned branches.** `terrarunner unlock <ws>` (approver policy) removes a lock, e.g. when a branch is dropped after its apply. Then run the workspace's branch to put state back.
+- **Clear approvals.** The approval message says the run is a branch apply, and that the workspace stays locked to the branch until it's merged.
+
+How it would be built:
+
+- **Git history in the plan build.** The Source action uses CodePipeline's full clone (`OutputArtifactFormat: CODEBUILD_CLONE_REF`) instead of a zip, and the plan checks `git merge-base --is-ancestor origin/<branch> HEAD`. In testing, full clone worked with a commit override (`--ref`): the build got that commit, its full history, and the remote branches as they were when the run started. No repository credentials were left in the build: the clone's remote is a CodeConnections proxy, and later `git fetch` commands failed. The build roles need `codeconnections:UseConnection`. Full clone isn't available in every region, and each build downloads the repository's whole history.
+- **The same clone replaces the `BranchHead` source action**, and lets the `NOT THE HEAD OF <branch>` flag say whether a commit is an older commit on the branch or not on it at all.
+- **The lock** is a small record per workspace (branch, commit, run, time) that only that workspace's apply and plan builds can write, and that the viewer policy can read. `terrarunner status` shows it.
+- **Triggers don't change.** Pushes to the workspace's branch start runs, and branch runs are started with the CLI or the console. Plans posted to pull requests are a separate, later feature.
+
 ## Command line, scripts and AI agents
 
 TerraRunner has no API of its own: everything is standard AWS (CodePipeline, CodeBuild, CloudWatch Logs). `bin/terrarunner` wraps the calls in a few commands with stable JSON output. It needs bash, the AWS CLI v2 and jq (plus git for `--ref` with a branch or tag name), and it uses your normal credentials (`AWS_PROFILE`, `AWS_REGION`). Add `--json` to any command.
@@ -309,6 +351,7 @@ TerraRunner has no API of its own: everything is standard AWS (CodePipeline, Cod
 | `terrarunner show WS ID` | plan summary, run source, plan hash, changes and errors |
 | `terrarunner show WS ID --plan` / `--log` | the plan text / the whole plan build log |
 | `terrarunner approve WS ID --sha HASH [--reject]` | approver only; refuses unless the run's plan hash is `HASH` |
+| `terrarunner affected [--repo OWNER/REPO] FILE... \| -` | workspaces whose push trigger matches the changed files (paths from the repository root; `-` reads stdin) |
 
 `--ref` takes a full commit SHA, or a branch or tag name. The CLI looks a name up in the workspace's repository with `git ls-remote`, so it gets the pushed commit and works from any directory. It tries the current checkout's remotes for that repository first, then the provider's SSH and HTTPS URLs with your git credentials, and never prompts. A name that is both a branch and a tag is refused.
 
@@ -344,6 +387,59 @@ A typical agent loop:
 5. After the merge, follow the run with `status` and `wait`, and tell a person when it's waiting for approval (`wait` exits 2).
 
 [`skills/terrarunner/SKILL.md`](skills/terrarunner/SKILL.md) is a Claude Code skill that teaches this loop. Copy the folder into `.claude/skills/` in your infrastructure repository, or into `~/.claude/skills/`, and put `bin/terrarunner` on the agent's `PATH`.
+
+### Pull-request plans in CI
+
+Your CI can plan every pull request and show the results on it, like speculative plans in Terraform Cloud. `bin/terrarunner-pr-check` runs in a pull-request job:
+1. It lists the files the pull request changes and finds the workspaces that use them (`terrarunner affected`, with each pipeline's own file filters).
+2. It starts a check of the pull request's commit in each of those workspaces and waits for them.
+3. It reports the results on the pull request (see below). Each result has the summary, the changes, the check run's ID and the plan hash.
+4. The job fails if any plan fails, so you can make it a required check before merging. A plan that destroys or replaces resources doesn't fail the job: the reviewer sees those changes in bold.
+
+Nothing is applied, and TerraRunner keeps no token for your Git provider: Bitbucket's pipeline proxy or GitHub's job token posts the results. A pull request that changes no workspace's files gets no plans and passes.
+
+**What it looks like:**
+- **Bitbucket:** one Code Insights report per workspace, named "TerraRunner: \<workspace>", in the pull request's Reports panel and on the pipeline run. It passes or fails with the plan and shows To add, To change and To destroy, the check run and the plan's SHA-256, with the changes in its details.
+- **GitHub:** one comment on the pull request, updated on every push (it's also the job summary):
+  ```markdown
+  ### TerraRunner plans for `5ed38d2f30a2`
+
+  - **network**: 1 to add, 0 to change, 0 to destroy (check `a21736b7-…`, plan sha256 `260351284338…`)
+    - `create` aws_ssm_parameter.test
+
+  Plan-only checks: nothing was applied. Read a plan with `terrarunner show <workspace> <check id> --plan`.
+  ```
+
+**Setup.** The infrastructure repository needs one CI file; nothing else in it changes, and the workspaces don't change either.
+1. Publish TerraRunner with `make publish`. Besides the templates, it uploads the CLI and `terrarunner-pr-check` to `s3://<runner bucket>/cli/<version>/`.
+2. In the tooling account, deploy `ci-access.yaml` once for each repository:
+   ```sh
+   # Bitbucket: the values are under Repository settings > Pipelines > OpenID Connect (UUIDs without braces).
+   aws cloudformation deploy --stack-name terrarunner-ci-<repo> \
+     --template-file build/templates/ci-access.yaml --capabilities CAPABILITY_NAMED_IAM \
+     --parameter-overrides Provider=Bitbucket BitbucketWorkspace=<workspace> \
+       BitbucketWorkspaceUuid=<uuid> BitbucketRepositoryUuid=<uuid> RoleName=terrarunner-ci-<repo>
+   # GitHub:
+   aws cloudformation deploy --stack-name terrarunner-ci-<repo> \
+     --template-file build/templates/ci-access.yaml --capabilities CAPABILITY_NAMED_IAM \
+     --parameter-overrides Provider=GitHub GitHubRepository=<owner>/<repo> RoleName=terrarunner-ci-<repo>
+   ```
+   - The stack creates the account's OIDC provider for that issuer. If the account already has one (for example for GitHub Actions), add `CreateOidcProvider=false`.
+   - `WorkspacePattern` (default `*`) limits which workspaces the repository's CI can check, for example `payments-*`.
+   - Its outputs are `RoleArn` and `CliLocation`, the two values the CI file needs.
+3. Add the CI file to the repository's default branch, with the region, `RoleArn` and `CliLocation` filled in:
+   - **Bitbucket:** copy [`examples/ci/bitbucket-pipelines.yml`](examples/ci/bitbucket-pipelines.yml) to `bitbucket-pipelines.yml` (or add its step to your existing file, under `pipelines: pull-requests:`), and enable Pipelines under Repository settings > Pipelines > Settings. It runs only on pull requests, so pushes use no build minutes.
+   - **GitHub:** copy [`examples/ci/github-actions.yml`](examples/ci/github-actions.yml) to `.github/workflows/terrarunner.yml`.
+4. Open a pull request that changes a workspace's files. The results appear in about the time of a plan plus a minute.
+5. Optional: require the check before merging, with a Bitbucket merge check ("Minimum number of successful builds") or a GitHub branch-protection rule requiring the `plans` job.
+
+To upgrade TerraRunner, change the version in `CliLocation` in the CI file once the new version is published.
+
+**What the CI role can do:** read the TerraRunner pipelines that match `WorkspacePattern`, start and stop their check pipelines, and read the check builds and their logs. It can't start a real run, approve, or read state or saved plans. Only this repository's pull-request jobs can assume it: GitHub `pull_request` jobs (with either the `repo:owner/repo` subject or the newer form with IDs, `repo:owner@<id>/repo@<id>`), or any Bitbucket Pipelines step of this repository.
+
+A check runs the pull request's code with the workspace's plan role, as `terrarunner check` does. With CI, anyone who can push a branch and open a pull request can do that. See the security model.
+
+Pull requests from forks aren't planned. GitHub gives fork pull requests no OIDC token, the GitHub example skips them, and a fork's commits aren't in the repository that TerraRunner reads.
 
 ### Without the CLI
 

@@ -1,0 +1,34 @@
+# TerraRunner plans on pull requests, for Bitbucket Pipelines.
+#
+# Plans every workspace a pull request changes, in TerraRunner's check
+# pipelines (plan only), and adds a Code Insights report for each one to the
+# pull request. The step fails if a plan fails.
+#
+# Before using it: deploy ci-access.yaml for this repository (see the README),
+# set the three values below from its outputs, and enable Pipelines for the
+# repository. Pushes run nothing: only pull requests do.
+image: amazon/aws-cli:2.44.6
+
+definitions:
+  steps:
+    - step: &terrarunner-plans
+        name: TerraRunner plans
+        oidc: true
+        clone:
+          depth: full
+        script:
+          - export AWS_REGION=us-west-2
+          - export AWS_ROLE_ARN=arn:aws:iam::111122223333:role/terrarunner-ci/terrarunner-ci
+          - export TERRARUNNER_CLI=s3://terrarunner-runner-111122223333-us-west-2/cli/0.1.0/
+          - dnf install -y -q --setopt=install_weak_deps=False git-core >/dev/null
+          - git config --global --add safe.directory "$BITBUCKET_CLONE_DIR"
+          - export AWS_WEB_IDENTITY_TOKEN_FILE="$(mktemp)"
+          - printf '%s' "$BITBUCKET_STEP_OIDC_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          - aws s3 cp --recursive --only-show-errors "$TERRARUNNER_CLI" /opt/terrarunner/
+          - chmod +x /opt/terrarunner/*
+          - /opt/terrarunner/terrarunner-pr-check
+
+pipelines:
+  pull-requests:
+    "**":
+      - step: *terrarunner-plans
