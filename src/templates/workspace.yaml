@@ -12,7 +12,7 @@ Metadata:
       - Label: { default: Workspace }
         Parameters: [WorkspaceName, Directory, Tool, IacVersion]
       - Label: { default: Source }
-        Parameters: [RepositoryId, Branch, TriggerSubdirectories, ExtraTriggerPaths]
+        Parameters: [RepositoryId, Branch, TriggerSubdirectories, ExtraTriggerPaths, ConnectionArn]
       - Label: { default: Target account }
         Parameters: [TargetAccountId, PlanRoleName, ApplyRoleName]
       - Label: { default: Approval }
@@ -46,6 +46,14 @@ Parameters:
     Type: String
     AllowedPattern: "^[^/\\s]+/[^/\\s]+$"
     Description: Source repository, as owner/repo.
+  ConnectionArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(arn:[a-z-]+:(codeconnections|codestar-connections):[a-z0-9-]+:[0-9]{12}:connection/[0-9a-f-]+)?$"
+    Description: >-
+      CodeConnections connection for this repository. Leave empty to use the
+      core stack's connection; set it for a repository on another provider
+      or organization. The connection must be in this region.
   Branch:
     Type: String
     Default: main
@@ -106,6 +114,7 @@ Parameters:
 
 Conditions:
   SameAccount: !Equals [!Ref TargetAccountId, ""]
+  UseCoreConnection: !Equals [!Ref ConnectionArn, ""]
   NeedsApproval: !Equals [!Ref ApprovalRequired, "true"]
   HasExtraPaths: !Not [!Equals [!Join ["", !Ref ExtraTriggerPaths], ""]]
   TriggerOnSubdirectories: !Equals [!Ref TriggerSubdirectories, "true"]
@@ -603,7 +612,7 @@ Resources:
               - Sid: Source
                 Effect: Allow
                 Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
-                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }
+                Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
 
   # CodePipeline starts a run as soon as the pipeline exists, so everything
   # that run needs must exist first.
@@ -655,7 +664,7 @@ Resources:
             - Name: Source
               ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
               Configuration:
-                ConnectionArn: { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }
+                ConnectionArn: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
                 FullRepositoryId: !Ref RepositoryId
                 BranchName: !Ref Branch
                 DetectChanges: false
@@ -667,7 +676,7 @@ Resources:
               Namespace: BranchHead
               ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
               Configuration:
-                ConnectionArn: { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }
+                ConnectionArn: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
                 FullRepositoryId: !Ref RepositoryId
                 BranchName: !Ref Branch
                 DetectChanges: false
@@ -780,7 +789,7 @@ Resources:
             - Name: Source
               ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
               Configuration:
-                ConnectionArn: { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }
+                ConnectionArn: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
                 FullRepositoryId: !Ref RepositoryId
                 BranchName: !Ref Branch
                 DetectChanges: false
@@ -852,7 +861,7 @@ Resources:
             # branch or tag (--ref) with git.
             Effect: Allow
             Action: [codeconnections:GetConnection, codestar-connections:GetConnection]
-            Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }
+            Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
           - Sid: ConnectionHost
             Effect: Allow
             Action: [codeconnections:GetHost, codestar-connections:GetHost]

@@ -13,6 +13,8 @@
 #   remote_state_read: [network-dev]  # workspaces whose state it may read
 #   repository: owner/repo            # default: repository in terraform.tfvars
 #   branch: main                      # default: branch in terraform.tfvars
+#   connection: arn:aws:codeconnections:...  # default: the core stack's connection;
+#                                     # for a repository on another provider or org
 workspaces:
   network-dev:
     directory: live/dev/network

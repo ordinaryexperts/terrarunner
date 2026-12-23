@@ -127,6 +127,7 @@ aws cloudformation deploy --stack-name terrarunner-core \
 ```
 
 - **The connection.** Without `ConnectionArn`, the stack creates a connection in **Pending** state. To finish it, go to **Developer Tools → Settings → Connections**, open the connection, choose **Update pending connection**, and install or choose the Bitbucket, GitHub or GitLab app.
+- **More than one provider or organization.** The core stack's connection is the default for every workspace. For repositories elsewhere (another provider, or another GitHub organization or Bitbucket workspace), create another connection in the same region, finish it the same way, and give those workspaces its ARN (`connection` in `workspaces.yaml`, or the workspace stack's `ConnectionArn` parameter). One installation can then run Bitbucket, GitHub and GitLab workspaces side by side.
 - **Slack.** A Slack admin first adds the Amazon Q Developer app (formerly AWS Chatbot) to the Slack workspace, and the workspace must be authorized in this account's Amazon Q Developer in chat applications console. Then pass its workspace ID and channel ID.
 - **`StateAdminPrincipalArns`.** These principals, plus TerraRunner's own roles, are the only ones that can read or write state and saved plans. Use this list for break-glass repairs such as `terraform untaint` or `state rm`, and for migrating state in.
 
@@ -276,12 +277,13 @@ Not available yet. This is the intended design; feedback is welcome in an issue.
       accounts: ["111111111111", "222222222222"]
       production_accounts: ["222222222222"] # workspaces here must use approval
       repositories: ["acme/payments-infra"]
+      connections: ["arn:aws:codeconnections:us-west-2:111122223333:connection/…"] # optional; default: the core connection only
       notifications: { email: payments-infra@example.com, slack_channel_id: C0123456789 }
   ```
 - **`teams/<team>.yaml`**, owned by each team (through CODEOWNERS), lists that team's workspaces with the same fields as `workspaces.yaml`. The admin workspace reads all of them, and its plan fails, naming the file and entry, when an entry:
   - doesn't start with `<team>-`, or has the same name as another entry
   - targets an account not in the team's `accounts`
-  - uses a repository not in the team's `repositories`
+  - uses a repository not in the team's `repositories`, or a connection not in its `connections`
   - turns approval off in one of the team's `production_accounts`
 - **A team stack (`team.yaml`)** for each team, created by the admin workspace. It holds:
   - managed policies `terrarunner-team-<team>-viewer`, `-operator`, `-approver` and `-variables`, scoped by the team's prefix as above, to attach to the team's permission sets

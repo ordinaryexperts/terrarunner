@@ -53,6 +53,7 @@ resource "aws_cloudformation_stack" "workspace" {
     IacVersion                = each.value.version
     RepositoryId              = try(each.value.repository, var.repository)
     Branch                    = try(each.value.branch, var.branch)
+    ConnectionArn             = try(each.value.connection, "")
     TriggerSubdirectories     = tostring(try(each.value.trigger_subdirectories, true))
     ExtraTriggerPaths         = join(",", try(each.value.extra_trigger_paths, []))
     TargetAccountId           = try(tostring(each.value.target_account), "")
