@@ -29,6 +29,7 @@ TerraRunner runs Terraform/OpenTofu as AWS CodePipeline pipelines, one per works
    - Otherwise compare `changes` (action + address) with what you intended. Explain any `delete` or `replace` to the user. Use `--plan` to see attribute changes.
 5. Report the summary and change list, and open a pull request with them if the user wants one.
 6. After the merge, the pipeline runs on its own. `terrarunner status <ws>` shows it. `terrarunner wait <ws> <id>` exits 2 when it's waiting for approval: tell the user, with the plan summary and the `BUILD_URL`. If the run source starts `NOT THE HEAD OF <branch>`, say so: applying it leaves state out of step with the branch until the change is merged.
+7. **Apply-before-merge workspaces** (`terrarunner status` may show `LOCKED to branch ...`): changes are applied from their branch with `terrarunner run <ws> --ref <branch>`, then merged. A run is refused if the branch doesn't contain the head of the workspace's branch (merge or rebase it first), or if the workspace is locked to another branch; report the refusal from `terrarunner show`, and use `terrarunner check` to plan meanwhile. Never run `terrarunner unlock` unless the user asks: it can lead to undoing an applied branch.
 
 ## Reference
 

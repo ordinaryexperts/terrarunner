@@ -16,7 +16,7 @@ Metadata:
       - Label: { default: Target account }
         Parameters: [TargetAccountId, PlanRoleName, ApplyRoleName]
       - Label: { default: Approval }
-        Parameters: [ApprovalRequired, ApprovalTimeoutMinutes]
+        Parameters: [ApprovalRequired, ApprovalTimeoutMinutes, ApplyBeforeMerge]
       - Label: { default: Advanced }
         Parameters: [RemoteStateReadWorkspaces, ComputeType, ApplyTimeoutMinutes, CoreStackName]
 
@@ -98,6 +98,15 @@ Parameters:
     Default: 1440
     MinValue: 5
     MaxValue: 86400
+  ApplyBeforeMerge:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true": changes are applied from their branch (terrarunner run --ref)
+      and merged afterwards. A branch must contain the head of Branch, and a
+      branch apply locks the workspace to that branch until it's merged.
+      Needs ApprovalRequired "true".
   RemoteStateReadWorkspaces:
     Type: CommaDelimitedList
     Default: ""
@@ -112,12 +121,20 @@ Parameters:
     MinValue: 5
     MaxValue: 480
 
+Rules:
+  ApplyBeforeMergeNeedsApproval:
+    RuleCondition: !Equals [!Ref ApplyBeforeMerge, "true"]
+    Assertions:
+      - Assert: !Equals [!Ref ApprovalRequired, "true"]
+        AssertDescription: ApplyBeforeMerge "true" needs ApprovalRequired "true".
+
 Conditions:
   SameAccount: !Equals [!Ref TargetAccountId, ""]
   UseCoreConnection: !Equals [!Ref ConnectionArn, ""]
   NeedsApproval: !Equals [!Ref ApprovalRequired, "true"]
   HasExtraPaths: !Not [!Equals [!Join ["", !Ref ExtraTriggerPaths], ""]]
   TriggerOnSubdirectories: !Equals [!Ref TriggerSubdirectories, "true"]
+  IsApplyBeforeMerge: !Equals [!Ref ApplyBeforeMerge, "true"]
 
 Resources:
   # ---- Roles in the tooling account --------------------------------------
@@ -181,6 +198,22 @@ Resources:
                 Effect: Allow
                 Action: codepipeline:GetPipelineExecution
                 Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}"
+              # Apply before merge: the plan reads the branch lock, and removes
+              # it once the branch is merged; the builds clone the repository.
+              - !If
+                - IsApplyBeforeMerge
+                - Sid: BranchLock
+                  Effect: Allow
+                  Action: [ssm:GetParameter, ssm:DeleteParameter]
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner-locks/${WorkspaceName}"
+                - !Ref AWS::NoValue
+              - !If
+                - IsApplyBeforeMerge
+                - Sid: Clone
+                  Effect: Allow
+                  Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                  Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                - !Ref AWS::NoValue
               - Sid: AssumeWorkspaceRoles
                 Effect: Allow
                 Action: sts:AssumeRole
@@ -250,6 +283,21 @@ Resources:
                   - !Sub
                     - "arn:${AWS::Partition}:iam::${Account}:role/terrarunner-target/${ApplyRoleName}"
                     - Account: !If [SameAccount, !Ref AWS::AccountId, !Ref TargetAccountId]
+              # Apply before merge: a branch apply records the branch lock.
+              - !If
+                - IsApplyBeforeMerge
+                - Sid: BranchLock
+                  Effect: Allow
+                  Action: ssm:PutParameter
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner-locks/${WorkspaceName}"
+                - !Ref AWS::NoValue
+              - !If
+                - IsApplyBeforeMerge
+                - Sid: Clone
+                  Effect: Allow
+                  Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                  Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                - !Ref AWS::NoValue
 
   # Only this workspace's state key (plus read-only access to the state of
   # the workspaces listed in RemoteStateReadWorkspaces).
@@ -446,6 +494,7 @@ Resources:
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
           - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
           - { Name: BRANCH, Value: !Ref Branch }
+          - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -521,6 +570,7 @@ Resources:
           - { Name: RUNNER_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" } }
           - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
+          - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -668,6 +718,8 @@ Resources:
                 FullRepositoryId: !Ref RepositoryId
                 BranchName: !Ref Branch
                 DetectChanges: false
+                # Apply before merge needs the git history in the builds.
+                OutputArtifactFormat: !If [IsApplyBeforeMerge, CODEBUILD_CLONE_REF, CODE_ZIP]
               OutputArtifacts: [{ Name: SourceOutput }]
             # The branch's head when the run starts. Runs started by hand can
             # override Source's commit but not this one, so the plan can flag
@@ -872,6 +924,11 @@ Resources:
             Effect: Allow
             Action: logs:GetLogEvents
             Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
+          - Sid: BranchLock
+            # Apply-before-merge workspaces: which branch the workspace is locked to.
+            Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner-locks/${WorkspaceName}"
           - Sid: LogsKey
             Effect: Allow
             Action: kms:Decrypt
@@ -898,6 +955,12 @@ Resources:
               - NeedsApproval
               - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}/Apply/Approval"
               - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}/ManualRunApproval/Approval"
+          # terrarunner unlock: remove an apply-before-merge branch lock, e.g.
+          # when a branch is dropped after its apply.
+          - Sid: Unlock
+            Effect: Allow
+            Action: ssm:DeleteParameter
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner-locks/${WorkspaceName}"
 
   OperatorPolicy:
     Type: AWS::IAM::ManagedPolicy

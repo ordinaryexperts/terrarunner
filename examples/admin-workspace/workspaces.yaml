@@ -7,6 +7,9 @@
 #   apply_role: TerraRunnerApply
 #   approval: true                    # false = apply without waiting (non-prod only)
 #   approval_timeout_minutes: 1440
+#   apply_before_merge: false         # default: apply_before_merge in terraform.tfvars;
+#                                     # true: apply from the branch, then merge
+#                                     # (see the README; needs approval)
 #   trigger_subdirectories: true      # false: only files directly in directory
 #                                     # (when directory contains other workspaces)
 #   extra_trigger_paths: [modules/**] # its own directory always triggers

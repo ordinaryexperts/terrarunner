@@ -12,6 +12,7 @@
 #   terrarunner wait WS EXECUTION_ID [--timeout SECONDS]
 #   terrarunner show WS EXECUTION_ID [--plan | --log]
 #   terrarunner approve WS EXECUTION_ID --sha PLAN_SHA256 [--reject] [--comment TEXT]
+#   terrarunner unlock WS
 #   terrarunner affected [--repo OWNER/REPO] FILE... | -
 #
 # Add --json to any command for machine-readable output.
@@ -27,6 +28,9 @@
 #   show    plan result and the list of changes (addresses and actions only);
 #           --plan prints the plan text, --log the whole build log.
 #   approve approves only if the run's plan hash is the one you reviewed.
+#   unlock  apply-before-merge workspaces: removes the lock a branch apply
+#           left, e.g. when the branch was dropped (approver policy). Then
+#           run the workspace's branch to put state back.
 #   affected  the workspaces whose push trigger matches any of the changed
 #           files (paths from the repository root; - reads them from stdin),
 #           using each pipeline's own file filters. --repo keeps only the
@@ -213,8 +217,13 @@ case "$cmd" in
     p="$(main_pipeline "$ws")"
     state="$(aws codepipeline get-pipeline-state --name "$p" --output json)"
     recent="$(aws codepipeline list-pipeline-executions --pipeline-name "$p" --max-items 5 --output json)"
-    out="$(jq -n --arg ws "$ws" --arg p "$p" --argjson s "$state" --argjson r "$recent" '{
-      workspace: $ws, pipeline: $p,
+    # Apply-before-merge workspaces: the branch lock, if any (null otherwise,
+    # or when it can't be read).
+    lock="$(aws ssm get-parameter --name "/terrarunner-locks/$ws" --query Parameter.Value \
+      --output text 2>/dev/null)" || lock=null
+    jq -e . <<<"$lock" >/dev/null 2>&1 || lock=null
+    out="$(jq -n --arg ws "$ws" --arg p "$p" --argjson s "$state" --argjson r "$recent" --argjson lock "$lock" '{
+      workspace: $ws, pipeline: $p, branch_lock: $lock,
       stages: [$s.stageStates[] | {stage: .stageName, status: (.latestExecution.status // null),
                execution_id: (.latestExecution.pipelineExecutionId // null)}],
       waiting_for_approval: [$s.stageStates[] | select(any(.actionStates[]?; .actionName == "Approval"
@@ -225,6 +234,7 @@ case "$cmd" in
                commit: ([.sourceRevisions[]? | select(.actionName == "Source") | .revisionId][0] // null)}] }')"
     if $json; then echo "$out"; else
       jq -r '"\(.workspace) (\(.pipeline))",
+        (if .branch_lock then "  LOCKED to branch \(.branch_lock.branches // [] | join(", ")) (commit \(.branch_lock.commit[0:12]), run \(.branch_lock.run), applied \(.branch_lock.applied_at // "-")): merge it, then run the workspace'"'"'s branch" else empty end),
         (.stages[] | "  \(.stage): \(.status // "-") \(.execution_id // "")"),
         (if (.waiting_for_approval | length) > 0 then
           (.waiting_for_approval[] | "  WAITING FOR APPROVAL: \(.execution_id) (stage \(.stage))") else empty end),
@@ -352,6 +362,24 @@ case "$cmd" in
       --result "$(jq -cn --arg s "${comment:-$result via terrarunner CLI}" --arg r "$result" '{summary: $s, status: $r}')" >/dev/null
     if $json; then jq -n --arg ex "$ex" --arg r "$result" --arg sha "$sha" '{execution_id: $ex, result: $r, plan_sha256: $sha}'
     else echo "$result $ex (plan $sha)"; fi
+    ;;
+
+  unlock)
+    ws="${1:?usage: terrarunner unlock WS}"
+    valid_ws "$ws"
+    name="/terrarunner-locks/$ws"
+    if ! lock="$(aws ssm get-parameter --name "$name" --query Parameter.Value --output text 2>&1)"; then
+      [[ "$lock" == *ParameterNotFound* ]] || die "could not read the lock: $lock"
+      if $json; then jq -n --arg ws "$ws" '{workspace: $ws, unlocked: false, lock: null}'
+      else echo "$ws is not locked"; fi
+      exit 0
+    fi
+    aws ssm delete-parameter --name "$name" >/dev/null
+    if $json; then jq -n --arg ws "$ws" --argjson l "$lock" '{workspace: $ws, unlocked: true, lock: $l}'
+    else
+      echo "unlocked $ws (was locked to $(jq -r '"branch \(.branches // [] | join(", ")), commit \(.commit[0:12])"' <<<"$lock"))"
+      echo "next: run the workspace's branch, so state matches it again (terrarunner run $ws)"
+    fi
     ;;
 
   affected)

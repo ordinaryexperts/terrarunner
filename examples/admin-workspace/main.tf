@@ -30,6 +30,12 @@ variable "branch" {
   description = "Branch whose pushes start a workspace's pipeline, unless it sets its own."
 }
 
+variable "apply_before_merge" {
+  type        = bool
+  default     = false
+  description = "Whether workspaces apply from their branch before merge, unless they set their own (see the README)."
+}
+
 variable "core_stack_name" {
   type    = string
   default = "terrarunner-core"
@@ -61,6 +67,7 @@ resource "aws_cloudformation_stack" "workspace" {
     ApplyRoleName             = try(each.value.apply_role, "TerraRunnerApply")
     ApprovalRequired          = tostring(try(each.value.approval, true))
     ApprovalTimeoutMinutes    = tostring(try(each.value.approval_timeout_minutes, 1440))
+    ApplyBeforeMerge          = tostring(try(each.value.apply_before_merge, var.apply_before_merge))
     RemoteStateReadWorkspaces = join(",", try(each.value.remote_state_read, []))
   }
 
@@ -76,6 +83,10 @@ resource "aws_cloudformation_stack" "workspace" {
     precondition {
       condition     = contains(["terraform", "opentofu"], each.value.tool)
       error_message = "workspace ${each.key}: tool must be terraform or opentofu."
+    }
+    precondition {
+      condition     = !try(each.value.apply_before_merge, var.apply_before_merge) || try(each.value.approval, true)
+      error_message = "workspace ${each.key}: apply_before_merge needs approval (leave approval true)."
     }
   }
 }

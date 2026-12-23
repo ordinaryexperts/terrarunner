@@ -33,6 +33,7 @@ It's in the same space as tools like Atlantis, but has nothing to host. Moving w
 - **Approvals through IAM.** Each workspace has viewer, operator and approver policies to attach to people, SSO permission sets or automation.
 - **Optional auto-apply** for non-production workspaces. Only push-triggered full runs apply without a person.
 - **Run options.** Start a run with `-target` or `-replace` addresses. You still get approval and plan pinning.
+- **Apply before merge (optional).** Apply a change from its branch and merge it afterwards. The branch must be up to date, and the workspace stays locked to it until it's merged.
 - **Check pipelines.** Plan any pushed commit, e.g. a feature branch before merge. They have read-only state access and no apply stage.
 - **Pull-request plans in CI.** Bitbucket Pipelines or GitHub Actions plan every workspace a pull request changes and report the results on the pull request, through an OIDC role that can only run checks.
 - **Variables and secrets** come from SSM Parameter Store.
@@ -303,45 +304,52 @@ You can also give each team or business unit its own installation in its own too
 
 By default a change is merged first, and the run on the workspace's branch applies it. Some teams apply from the feature branch instead, and merge only after the apply succeeds. When an apply fails even though its plan looked right, the fix goes on the same branch, so the main branch doesn't need a series of follow-up hotfixes, and it only ever receives code that has applied.
 
-**Today** you can apply a branch with `terrarunner run <ws> --ref <branch>` (see *Applying another commit* in [Day-to-day use](#day-to-day-use)), but nothing makes it safe as a routine workflow:
+Any workspace can apply a branch with `terrarunner run <ws> --ref <branch>` (see *Applying another commit* in [Day-to-day use](#day-to-day-use)); the approval message flags it `NOT THE HEAD OF <branch>`. On its own that isn't safe as a routine workflow:
 
 - **Branches can undo each other.** While branch A is applied but not merged, a run from branch B, or from the main branch, plans to undo A's changes. In an auto-apply workspace a push to the main branch applies that without a person.
 - **Nothing checks that the branch is up to date.** If B was branched before A merged and wasn't rebased, applying B undoes A even after A has merged.
 - **An applied branch can be abandoned**, leaving state and the main branch different with no end date.
 
-### Planned: `apply_before_merge` workspaces
+`apply_before_merge` workspaces enforce the rules that make it safe.
 
-Not available yet. This is the intended design; feedback is welcome in an issue.
+### `apply_before_merge` workspaces
 
-Set `apply_before_merge: true` on a workspace in `workspaces.yaml`. The workflow is then:
+Set `apply_before_merge: true` on a workspace in `workspaces.yaml`, or for every workspace in the admin workspace's `terraform.tfvars` (a workspace's own setting wins). It's the workspace stack's `ApplyBeforeMerge` parameter. The workflow is then:
 
-1. Push a branch. Optionally plan it with `terrarunner check <ws> --ref <branch>`.
-2. `terrarunner run <ws> --ref <branch>`: plan, approval, apply, as for any run.
-3. If the apply fails, push a fix to the same branch and run again.
-4. Merge. The run that the merge starts on the workspace's branch should plan no changes. That confirms state matches the main branch, and unlocks the workspace.
+1. Push a branch. Optionally plan it with `terrarunner check <ws> --ref <branch>`, or let [pull-request plans](#pull-request-plans-in-ci) do it.
+2. `terrarunner run <ws> --ref <branch>`: plan, approval, apply, as for any run. The approval message says `BRANCH APPLY of <branch>`.
+3. If the apply fails, push a fix to the same branch and run it again.
+4. Merge. The run that the merge starts on the workspace's branch plans no changes, and removes the lock.
 
 The pipeline enforces these rules:
 
-- **Up to date.** A run from another branch is refused at plan time unless its commit contains the head of the workspace's branch ("merge or rebase `<branch>` into it first").
-- **Locked after a branch apply.** A successful apply from branch X locks the workspace to X. While it's locked:
-  - more runs from X can apply (fixing forward)
-  - runs from any other branch are refused at plan time, with the lock's branch and commit (use the check pipeline to plan them)
-  - runs from the workspace's branch that plan changes are refused, because they would undo X
-- **Unlocked by the merge.** A run from the workspace's branch that plans no changes removes the lock.
-- **No auto-apply.** `apply_before_merge` workspaces always require approval. Runs from the workspace's branch normally have nothing to apply. When they do (say a change was merged without a branch apply), they wait for approval like any other run.
-- **Abandoned branches.** `terrarunner unlock <ws>` (approver policy) removes a lock, e.g. when a branch is dropped after its apply. Then run the workspace's branch to put state back.
-- **Clear approvals.** The approval message says the run is a branch apply, and that the workspace stays locked to the branch until it's merged.
+- **Up to date.** A run of any commit other than the head of the workspace's branch must contain that head, or its plan is refused ("merge or rebase `<branch>` into it first"). That includes older commits of the branch.
+- **Locked after a branch apply.** A successful branch apply locks the workspace to that branch: the commit, its branch names and the run. While it's locked:
+  - more runs from the same branch can apply, to fix forward. A commit counts as the same branch if it contains the locked commit or has one of its branch names, so a rebased branch still counts.
+  - runs from any other branch are refused at plan time, with the lock's branch and commit. Plan them in the check pipeline, which ignores the lock.
+  - runs from the workspace's branch that plan changes are refused, because they would undo the branch's apply.
+- **Unlocked by the merge.** A run from the workspace's branch removes the lock when the branch contains the locked commit (a merge commit or fast-forward), or when it plans no changes (a squash merge).
+- **No auto-apply.** `apply_before_merge` needs `approval: true`. Runs from the workspace's branch normally have nothing to apply. When they do (say a change was merged without a branch apply), they wait for approval like any other run.
+- **Abandoned branches.** `terrarunner unlock <ws>` (approver policy) removes a lock, e.g. when a branch is dropped after its apply. Then run the workspace's branch, and approve it, to put state back.
+- **Visible.** `terrarunner status <ws>` shows the lock, and the run log says why a run was refused or what it did to the lock.
 
-How it would be built:
+How it works:
 
-- **Git history in the plan build.** The Source action uses CodePipeline's full clone (`OutputArtifactFormat: CODEBUILD_CLONE_REF`) instead of a zip, and the plan checks `git merge-base --is-ancestor origin/<branch> HEAD`. In testing, full clone worked with a commit override (`--ref`): the build got that commit, its full history, and the remote branches as they were when the run started. No repository credentials were left in the build: the clone's remote is a CodeConnections proxy, and later `git fetch` commands failed. The build roles need `codeconnections:UseConnection`. Full clone isn't available in every region, and each build downloads the repository's whole history.
-- **The same clone replaces the `BranchHead` source action**, and lets the `NOT THE HEAD OF <branch>` flag say whether a commit is an older commit on the branch or not on it at all.
-- **The lock** is a small record per workspace (branch, commit, run, time) that only that workspace's apply and plan builds can write, and that the viewer policy can read. `terrarunner status` shows it.
+- **Git history in the builds.** The main pipeline's source is CodePipeline's full clone (`OutputArtifactFormat: CODEBUILD_CLONE_REF`) instead of a zip, so the plan can compare commits with `git merge-base --is-ancestor` and find the branch names pointing at a commit. The clone's remote is a CodeConnections proxy, and no repository credentials are left in the build. The plan and apply build roles get `codeconnections:UseConnection`. Full clone isn't available in every region, and each build downloads the repository's whole history. The check pipeline keeps the zip.
+- **The lock** is an SSM parameter, `/terrarunner-locks/<ws>`. Only the workspace's apply build writes it, only its plan build and the approver policy delete it, and the viewer policy reads it. Anyone who can write that parameter can lock or unlock the workspace; treat that access like the approver policy.
 - **Triggers don't change.** Pushes to the workspace's branch start runs, and branch runs are started with the CLI or the console. [Pull-request plans in CI](#pull-request-plans-in-ci) work alongside it unchanged: they plan a branch in the check pipeline and never apply.
+- **Turning it off** leaves any lock parameter in place, unused. Remove it with `terrarunner unlock <ws>` first.
 
 ## Command line, scripts and AI agents
 
 TerraRunner has no API of its own: everything is standard AWS (CodePipeline, CodeBuild, CloudWatch Logs). `bin/terrarunner` wraps the calls in a few commands with stable JSON output. It needs bash, the AWS CLI v2 and jq (plus git for `--ref` with a branch or tag name), and it uses your normal credentials (`AWS_PROFILE`, `AWS_REGION`). Add `--json` to any command.
+
+**Installing it.** The CLI is one bash script: put it on your `PATH`. Either copy `bin/terrarunner` from this repository, or download the copy `make publish` put in the runner bucket, which matches your installation's version:
+```sh
+aws s3 cp s3://terrarunner-runner-<tooling account>-<region>/cli/<version>/terrarunner ~/.local/bin/terrarunner
+chmod +x ~/.local/bin/terrarunner
+```
+Downloading needs read access to the runner bucket's `cli/` folder, which the viewer policy doesn't give; an administrator can copy it out for you instead.
 
 | Command | What it does |
 |---|---|
@@ -353,6 +361,7 @@ TerraRunner has no API of its own: everything is standard AWS (CodePipeline, Cod
 | `terrarunner show WS ID` | plan summary, run source, plan hash, changes and errors |
 | `terrarunner show WS ID --plan` / `--log` | the plan text / the whole plan build log |
 | `terrarunner approve WS ID --sha HASH [--reject]` | approver only; refuses unless the run's plan hash is `HASH` |
+| `terrarunner unlock WS` | apply-before-merge workspaces: remove a branch lock (approver policy) |
 | `terrarunner affected [--repo OWNER/REPO] FILE... \| -` | workspaces whose push trigger matches the changed files (paths from the repository root; `-` reads stdin) |
 
 `--ref` takes a full commit SHA, or a branch or tag name. The CLI looks a name up in the workspace's repository with `git ls-remote`, so it gets the pushed commit and works from any directory. It tries the current checkout's remotes for that repository first, then the provider's SSH and HTTPS URLs with your git credentials, and never prompts. A name that is both a branch and a tag is refused.

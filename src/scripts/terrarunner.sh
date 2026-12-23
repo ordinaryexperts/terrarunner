@@ -246,11 +246,119 @@ tf_init() {
     -backend-config="profile=terrarunner-state")
 }
 
+# ---- Apply before merge ---------------------------------------------------
+# In an apply-before-merge workspace (APPLY_BEFORE_MERGE=true) changes are
+# applied from their branch and merged afterwards. The main pipeline's source
+# is a full git clone, so the plan can check history:
+#   - A run of any commit other than the head of BRANCH must contain that head
+#     (the branch is up to date), or it would undo what's already applied.
+#   - A branch apply locks the workspace to that branch: an SSM parameter
+#     (/terrarunner-locks/<ws>) with the commit, its branch names and the run.
+#     While it exists, runs of other branches are refused, and runs of BRANCH
+#     that plan changes are refused, because they'd undo the branch's apply.
+#     A later commit of the same branch (it contains the locked commit, or has
+#     one of its branch names, e.g. after a rebase) can apply to fix forward.
+#   - A run of BRANCH removes the lock when its head contains the locked
+#     commit (merged), or when it plans no changes (e.g. a squash merge).
+#   - terrarunner unlock (approver policy) removes a lock by hand.
+lock_param="/terrarunner-locks/${WORKSPACE}"
+lock_text() {
+  jq -r '"branch \(.branches // [] | if length > 0 then join(", ") else "(none)" end) (commit \(.commit[0:12]), run \(.run // "-")\(if .applied_at then ", applied \(.applied_at)" else "" end))"' <<<"$1"
+}
+# read_lock: prints the lock's JSON, or nothing when the workspace isn't locked.
+read_lock() {
+  local v err
+  if v="$(aws ssm get-parameter --name "$lock_param" --query Parameter.Value --output text 2>/tmp/terrarunner-lock-err)"; then
+    printf '%s' "$v"
+    return 0
+  fi
+  err="$(cat /tmp/terrarunner-lock-err)"
+  [[ "$err" == *ParameterNotFound* ]] && return 0
+  die "could not read the branch lock $lock_param: $err"
+}
+git_src() { git -C "$src" "$@"; }
+has_commit() { git_src cat-file -e "$1^{commit}" 2>/dev/null; }
+# is_ancestor A B: A is B or one of its ancestors (false if either is unknown).
+is_ancestor() { has_commit "$1" && has_commit "$2" && git_src merge-base --is-ancestor "$1" "$2"; }
+
+lock=""
+pending_lock="{}"
+abm_before_plan() {
+  local head branches lock_commit lb b same=false
+  git_src rev-parse --git-dir >/dev/null 2>&1 ||
+    die "apply before merge needs the full clone source (no git repository in the build)"
+  head="$(git_src rev-parse HEAD)"
+  [[ "$head" == "$commit" ]] || die "the build checked out $head, not the run's commit $commit"
+  if [[ -z "${BRANCH_HEAD:-}" ]] || ! has_commit "$BRANCH_HEAD"; then
+    die "could not find the head of ${BRANCH} (${BRANCH_HEAD:-unknown}) in the clone"
+  fi
+  lock="$(read_lock)"
+  lock_commit=""
+  if [[ -n "$lock" ]]; then
+    log "workspace is locked to $(lock_text "$lock")"
+    lock_commit="$(jq -r '.commit // empty' <<<"$lock")"
+  fi
+
+  if [[ "$commit" == "$BRANCH_HEAD" ]]; then
+    # A run of the workspace's branch.
+    [[ -z "$lock" ]] && return 0
+    if [[ -n "$lock_commit" ]] && is_ancestor "$lock_commit" "$commit"; then
+      log "${BRANCH} contains the locked commit: the branch is merged, and this run removes the lock"
+      lock_action=delete
+    else
+      log "${BRANCH} doesn't contain the locked commit: this run removes the lock if it plans no changes (e.g. after a squash merge), and is refused otherwise"
+      lock_action=delete-if-no-changes
+    fi
+    return 0
+  fi
+
+  # A branch apply: any other commit.
+  is_ancestor "$BRANCH_HEAD" "$commit" ||
+    die "commit ${commit:0:12} doesn't contain the head of ${BRANCH} (${BRANCH_HEAD:0:12}): merge or rebase ${BRANCH} into it first, or it would undo what ${BRANCH} has applied"
+  branches="$(git_src for-each-ref --points-at "$commit" --format='%(refname:lstrip=3)' refs/remotes/origin |
+    grep -vx -e HEAD -e "$BRANCH" | jq -Rn '[inputs]')" || branches='[]'
+  if [[ -n "$lock" ]]; then
+    if [[ -n "$lock_commit" ]] && is_ancestor "$lock_commit" "$commit"; then same=true; fi
+    while IFS= read -r b; do
+      if jq -e --arg b "$b" '.branches // [] | index($b)' <<<"$lock" >/dev/null; then same=true; fi
+    done < <(jq -r '.[]' <<<"$branches")
+    [[ $same == true ]] ||
+      die "the workspace is locked to $(lock_text "$lock"): merge that branch into ${BRANCH} and run ${BRANCH}, or remove the lock with 'terrarunner unlock ${WORKSPACE}'. Plan this commit meanwhile with 'terrarunner check'"
+    log "this commit continues the locked branch: it may apply (fixing forward)"
+  fi
+  lb="$(jq -r 'if length > 0 then join(", ") else "commit" end' <<<"$branches")"
+  run_source="BRANCH APPLY of ${lb}, up to date with ${BRANCH}; the workspace stays locked to it until it's merged: $run_source"
+  pending_lock="$(jq -cn --arg c "$commit" --argjson b "$branches" --arg r "${PIPELINE_EXECUTION_ID:-}" \
+    '{commit: $c, branches: $b, run: $r}')"
+  lock_action="write"
+}
+
+abm_after_plan() {
+  case "$lock_action" in
+    write)
+      # Only an apply locks; a plan without changes has nothing to apply.
+      if [[ $has == true ]]; then printf '%s\n' "$pending_lock" >"$out/lock.json"; fi
+      ;;
+    delete)
+      aws ssm delete-parameter --name "$lock_param" >/dev/null || die "could not remove the branch lock $lock_param"
+      log "removed the branch lock: ${BRANCH} contains the branch"
+      ;;
+    delete-if-no-changes)
+      [[ $has == false ]] ||
+        die "the workspace is locked to $(lock_text "$lock"), and this run of ${BRANCH} plans changes that would undo that branch's apply. Merge the branch first; if it was dropped, run 'terrarunner unlock ${WORKSPACE}' and then ${BRANCH} to put state back"
+      aws ssm delete-parameter --name "$lock_param" >/dev/null || die "could not remove the branch lock $lock_param"
+      log "removed the branch lock: ${BRANCH} plans no changes, so state matches it"
+      ;;
+  esac
+}
+
 case "$step" in
   plan)
     read_run
     check=false
     [[ "${CHECK:-}" == true ]] && check=true
+    abm=false
+    [[ "${APPLY_BEFORE_MERGE:-}" == true && $check == false ]] && abm=true
     started="started by $trigger_type${trigger_detail:+ ($trigger_detail)}"
     case "$trigger_type" in Webhook | WebhookV2) started="push" ;; esac
     run_source="commit ${commit:0:12}, $started"
@@ -258,7 +366,10 @@ case "$step" in
     # started (the main pipeline's BranchHead source action). Applying any
     # other commit (another branch, or an older one) leaves state ahead of or
     # behind the branch: the next run from the branch plans to undo it.
-    if [[ -n "${BRANCH_HEAD:-}" && "$commit" != "$BRANCH_HEAD" ]]; then
+    lock_action=none
+    if [[ $abm == true ]]; then
+      abm_before_plan
+    elif [[ -n "${BRANCH_HEAD:-}" && "$commit" != "$BRANCH_HEAD" ]]; then
       run_source="NOT THE HEAD OF ${BRANCH:?} (head is ${BRANCH_HEAD:0:12}): $run_source"
       log "this commit is not the head of ${BRANCH}; after an apply, the next run from ${BRANCH} plans to undo these changes unless they are merged"
     fi
@@ -321,13 +432,15 @@ case "$step" in
     sha="$(sha256sum tfplan | cut -d' ' -f1)"
     has=false
     [[ $rc -eq 2 ]] && has=true
+    mkdir -p "$out"
+    echo '{}' >"$out/lock.json"
+    if [[ $abm == true ]]; then abm_after_plan; fi
     # Auto-apply applies only plain push-triggered runs; anything else waits
     # for a person (ManualRunApproval stage).
     approve_manual=false
     if [[ $has == true && $check == false ]]; then
       if ((${#run_opts[@]} > 0)) || [[ $started != push ]]; then approve_manual=true; fi
     fi
-    mkdir -p "$out"
     cp tfplan .terraform.lock.hcl "$out/"
     printf '%s\n' "$vars_sha256" >"$out/variables.sha256"
     jq '{changes: .}' <<<"$changes" >"$out/changes.json"
@@ -377,6 +490,15 @@ case "$step" in
     (cd "$tfdir" && tf apply -input=false -no-color \
       -lock-timeout=10m tfplan)
     log "applied the approved plan"
+    # A branch apply (apply before merge) locks the workspace to its branch.
+    if [[ "${APPLY_BEFORE_MERGE:-}" == true && -s "$plan_dir/lock.json" ]] &&
+      jq -e '.commit' "$plan_dir/lock.json" >/dev/null; then
+      lock="$(jq -c --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '. + {applied_at: $t}' "$plan_dir/lock.json")"
+      aws ssm put-parameter --name "$lock_param" --type String --overwrite --value "$lock" \
+        --description "TerraRunner: ${WORKSPACE} is locked to a branch applied before merge" >/dev/null ||
+        die "applied, but could not record the branch lock $lock_param; runs of the workspace's branch would undo this apply until it's merged"
+      log "workspace locked to $(lock_text "$lock") until it's merged"
+    fi
     ;;
 
   *) die "unknown step '$step'" ;;
