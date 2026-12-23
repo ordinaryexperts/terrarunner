@@ -337,7 +337,7 @@ How it would be built:
 - **Git history in the plan build.** The Source action uses CodePipeline's full clone (`OutputArtifactFormat: CODEBUILD_CLONE_REF`) instead of a zip, and the plan checks `git merge-base --is-ancestor origin/<branch> HEAD`. In testing, full clone worked with a commit override (`--ref`): the build got that commit, its full history, and the remote branches as they were when the run started. No repository credentials were left in the build: the clone's remote is a CodeConnections proxy, and later `git fetch` commands failed. The build roles need `codeconnections:UseConnection`. Full clone isn't available in every region, and each build downloads the repository's whole history.
 - **The same clone replaces the `BranchHead` source action**, and lets the `NOT THE HEAD OF <branch>` flag say whether a commit is an older commit on the branch or not on it at all.
 - **The lock** is a small record per workspace (branch, commit, run, time) that only that workspace's apply and plan builds can write, and that the viewer policy can read. `terrarunner status` shows it.
-- **Triggers don't change.** Pushes to the workspace's branch start runs, and branch runs are started with the CLI or the console. Plans posted to pull requests are a separate, later feature.
+- **Triggers don't change.** Pushes to the workspace's branch start runs, and branch runs are started with the CLI or the console. [Pull-request plans in CI](#pull-request-plans-in-ci) work alongside it unchanged: they plan a branch in the check pipeline and never apply.
 
 ## Command line, scripts and AI agents
 
