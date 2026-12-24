@@ -18,7 +18,7 @@ VERSION ?= $(shell cat VERSION)$(if $(GIT_SHA),+$(GIT_SHA),-dev)$(if $(GIT_DIRTY
 
 SHELLCHECK ?= $(if $(shell command -v shellcheck),shellcheck,docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.10.0)
 TFLINT ?= $(if $(shell command -v tflint),tflint,docker run --rm -v "$(CURDIR)":/data -w /data ghcr.io/terraform-linters/tflint:v0.55.1)
-SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh bin/terrarunner bin/terrarunner-pr-check
+SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh src/scripts/notify.sh bin/terrarunner bin/terrarunner-pr-check
 CLI := bin/terrarunner bin/terrarunner-pr-check
 
 .PHONY: package lint lint-cfn lint-sh lint-tf publish urls clean version
@@ -35,7 +35,7 @@ lint-cfn: package
 	cfn-lint build/templates/*.yaml
 
 lint-sh:
-	$(SHELLCHECK) $(SCRIPTS)
+	$(SHELLCHECK) -x $(SCRIPTS)
 
 lint-tf:
 	@for d in examples/*/; do echo "tflint $$d"; $(TFLINT) --chdir="$$d"; done

@@ -301,10 +301,11 @@ Resources:
       KmsKeyId: !GetAtt LogsKey.Arn
 
   # ---- Notifications ------------------------------------------------------
-  # Email: TerraRunner's builds publish readable messages here (plan ready
-  # for approval, applied), and each workspace's EventBridge rule publishes
-  # failed runs. Messages carry names, links and changed resource addresses,
-  # never attribute values.
+  # Each workspace's builds send the same message to both topics: email
+  # (plain text with a subject) and chat (Amazon Q Developer custom
+  # notifications for Slack), when a plan waits for approval, once it's
+  # applied, and when a run fails. Messages carry names, links and changed
+  # resource addresses, never attribute values.
   NotificationTopic:
     Type: AWS::SNS::Topic
     Properties:
@@ -318,22 +319,6 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          - Sid: CodeStarNotifications
-            Effect: Allow
-            Principal: { Service: codestar-notifications.amazonaws.com }
-            Action: sns:Publish
-            Resource: !Ref NotificationTopic
-            Condition:
-              StringEquals:
-                aws:SourceAccount: !Ref AWS::AccountId
-          - Sid: FailedRunRules
-            Effect: Allow
-            Principal: { Service: events.amazonaws.com }
-            Action: sns:Publish
-            Resource: !Ref NotificationTopic
-            Condition:
-              StringEquals:
-                aws:SourceAccount: !Ref AWS::AccountId
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: "*"
@@ -343,10 +328,6 @@ Resources:
               Bool:
                 aws:SecureTransport: "false"
 
-  # Chat: pipeline notification rules publish CodePipeline's own events here
-  # (approval needed, run failed), which Amazon Q Developer in chat
-  # applications shows as formatted Slack messages. Kept apart from the email
-  # topic so email subscribers never get that JSON.
   ChatTopic:
     Type: AWS::SNS::Topic
     Properties:
@@ -360,14 +341,6 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          - Sid: CodeStarNotifications
-            Effect: Allow
-            Principal: { Service: codestar-notifications.amazonaws.com }
-            Action: sns:Publish
-            Resource: !Ref ChatTopic
-            Condition:
-              StringEquals:
-                aws:SourceAccount: !Ref AWS::AccountId
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: "*"

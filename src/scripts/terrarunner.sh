@@ -246,42 +246,10 @@ tf_init() {
     -backend-config="profile=terrarunner-state")
 }
 
-# ---- Email notifications --------------------------------------------------
-# notify SUBJECT BODY: publishes to the core's email topic (NOTIFY_TOPIC_ARN).
-# Never fails the run: a lost email mustn't block a plan or an apply.
-notify() {
-  [[ -n "${NOTIFY_TOPIC_ARN:-}" ]] || return 0
-  local subject="TerraRunner ${1}"
-  subject="${subject//[$'\n\r']/ }"
-  ((${#subject} > 99)) && subject="${subject:0:96}..."
-  aws sns publish --topic-arn "$NOTIFY_TOPIC_ARN" --subject "$subject" --message "$2" >/dev/null ||
-    log "WARNING: could not send the email notification"
-  return 0
-}
-# notify_details SUMMARY_JSON: the plan summary, run, hash and changes, as
-# text (addresses and actions only, never attribute values).
-notify_details() {
-  jq -r '
-    # Data sources read again at apply time change nothing: leave them out.
-    [ .changes[] | select(.actions != ["read"]) ] as $c
-    | ($c | length) as $n
-    | "Plan: \(.summary)",
-      "Run: \(.run)",
-      "Plan SHA-256: \(.plan_sha256)",
-      (if $n > 0 then "", "Changes:",
-        ($c[:50][]
-         | (.actions | join(",")) as $a
-         | ({"delete,create": "replace", "create,delete": "replace"}[$a] // $a) as $l
-         | "  \(if $l == "no-op" then (if .importing then "import" else "move" end) else $l end) \(.address)"
-           + (if .previous_address then " (moved from \(.previous_address))" else "" end)),
-        (if $n > 50 then "  ... and \($n - 50) more (see the plan log)" else empty end)
-      else empty end),
-      (if .build_url != "" then "", "The full plan (build log):", "  \(.build_url)" else empty end)' "$1"
-}
-console_url() {
-  printf 'https://%s.console.aws.amazon.com/codesuite/codepipeline/pipelines/%s/executions/%s/visualization?region=%s' \
-    "$AWS_REGION" "${PIPELINE_NAME:-terrarunner-$WORKSPACE}" "${PIPELINE_EXECUTION_ID:-}" "$AWS_REGION"
-}
+# ---- Notifications --------------------------------------------------------
+# notify, plan_ready_body and applied_body: see notify.sh.
+# shellcheck source-path=SCRIPTDIR source=notify.sh
+. "$(dirname "${BASH_SOURCE[0]}")/notify.sh"
 
 # ---- Apply before merge ---------------------------------------------------
 # In an apply-before-merge workspace (APPLY_BEFORE_MERGE=true) changes are
@@ -509,16 +477,11 @@ case "$step" in
     jq -n --arg summary "$summary" --arg run "$run_options; $run_source" --arg sha "$sha" \
       --arg build "${CODEBUILD_BUILD_URL:-}" --argjson changes "$changes" \
       '{summary: $summary, run: $run, plan_sha256: $sha, build_url: $build, changes: $changes}' >"$out/summary.json"
-    # Email when the run will wait for a person (approval stage, or a manual
-    # run in an auto-apply workspace). Auto-applied runs email once applied.
+    # Notify when the run will wait for a person (approval stage, or a manual
+    # run in an auto-apply workspace). Auto-applied runs notify once applied.
     if [[ $check == false && $has == true ]] &&
       [[ "${APPROVAL_REQUIRED:-true}" == true || $approve_manual == true ]]; then
-      notify "${WORKSPACE}: approve ${summary}" "$(
-        printf '%s (%s %s) has a plan waiting for approval.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
-        notify_details "$out/summary.json"
-        printf '\nApprove in the console (the approval opens about a minute after this email):\n  %s\n' "$(console_url)"
-        printf 'or, after reviewing the plan:\n  terrarunner approve %s %s --sha %s\n' "$WORKSPACE" "${PIPELINE_EXECUTION_ID:-}" "$sha"
-      )"
+      notify "${WORKSPACE}: approve ${summary}" plan_ready_body "$out/summary.json"
     fi
     ;;
 
@@ -563,11 +526,7 @@ case "$step" in
       log "workspace locked to $(lock_text "$lock") until it's merged"
     fi
     if [[ -s "$plan_dir/summary.json" ]]; then
-      notify "${WORKSPACE}: applied $(jq -r .summary "$plan_dir/summary.json")" "$(
-        printf '%s (%s %s) applied its approved plan.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
-        notify_details "$plan_dir/summary.json"
-        printf '\nThe run in the console:\n  %s\n' "$(console_url)"
-      )"
+      notify "${WORKSPACE}: applied $(jq -r .summary "$plan_dir/summary.json")" applied_body "$plan_dir/summary.json"
     fi
     ;;
 

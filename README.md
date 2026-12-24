@@ -37,7 +37,7 @@ It's in the same space as tools like Atlantis, but has nothing to host. Moving w
 - **Check pipelines.** Plan any pushed commit, e.g. a feature branch before merge. They have read-only state access and no apply stage.
 - **Pull-request plans in CI.** Bitbucket Pipelines or GitHub Actions plan every workspace a pull request changes and report the results on the pull request, through an OIDC role that can only run checks.
 - **Variables and secrets** come from SSM Parameter Store.
-- **Notifications** by email and Slack: readable emails when a plan is waiting for approval, when it's applied and when a run fails (runs with no changes send nothing), and Slack messages when a run needs approval or fails.
+- **Notifications** by email, Slack or both, with the same message on each: when a plan is waiting for approval (with its changes and the approve command), when it's applied, and when a run fails (with where and why). Runs with no changes send nothing.
 - **The admin workspace.** Manage all workspaces from one `workspaces.yaml` that TerraRunner itself plans and applies.
 - **A CLI for people, scripts and AI agents** (`bin/terrarunner`), with JSON output.
 
@@ -62,7 +62,7 @@ There are three CloudFormation templates:
 |---|---|---|---|
 | `core.yaml` | tooling account | once | state, artifact and runner buckets; data and logs KMS keys; log group; SNS topics for email and Slack (both optional); repository connection |
 | `target-account.yaml` | each target account | once per account (more for different permissions) | `TerraRunnerPlan` (read-only by default) and `TerraRunnerApply` roles |
-| `workspace.yaml` | tooling account | once per workspace | the main pipeline `terrarunner-<ws>`, the check pipeline `terrarunner-<ws>_check`, CodeBuild projects, IAM roles, notification rule, viewer/operator/approver policies |
+| `workspace.yaml` | tooling account | once per workspace | the main pipeline `terrarunner-<ws>`, the check pipeline `terrarunner-<ws>_check`, CodeBuild projects, IAM roles, failed-run rule and notify build, viewer/operator/approver policies |
 
 **A run, step by step:**
 1. **Plan.** Plan records the state's S3 version, runs `plan -detailed-exitcode -out=tfplan`, and saves the plan and lock file as an encrypted artifact. It exports `SUMMARY`, `HAS_CHANGES`, `PLAN_SHA256`, `RUN_OPTIONS`, `RUN_SOURCE` and `BUILD_URL`.
@@ -110,10 +110,6 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 ### 0. Prerequisites (once per tooling account)
 
 - Bash, Python 3, `make`, the AWS CLI v2, jq and `cfn-lint`. Docker is used for shellcheck and tflint unless they're installed.
-- **The CodeStar Notifications service-linked role.** CloudFormation's handler for notification rules fails with an unhelpful "Invalid request" if this role doesn't exist yet. An "already exists" error means you can skip this step.
-  ```sh
-  aws iam create-service-linked-role --aws-service-name codestar-notifications.amazonaws.com
-  ```
 - **CodeBuild concurrency.** New accounts often allow only 1 concurrent build. Request an increase to the "Concurrently running builds for Linux/Small environment" quota before onboarding many workspaces.
 
 ### 1. Core stack (tooling account)
@@ -129,8 +125,13 @@ aws cloudformation deploy --stack-name terrarunner-core \
 
 - **The connection.** Without `ConnectionArn`, the stack creates a connection in **Pending** state. To finish it, go to **Developer Tools → Settings → Connections**, open the connection, choose **Update pending connection**, and install or choose the Bitbucket, GitHub or GitLab app.
 - **More than one provider or organization.** The core stack's connection is the default for every workspace. For repositories elsewhere (another provider, or another GitHub organization or Bitbucket workspace), create another connection in the same region, finish it the same way, and give those workspaces its ARN (`connection` in `workspaces.yaml`, or the workspace stack's `ConnectionArn` parameter). One installation can then run Bitbucket, GitHub and GitLab workspaces side by side.
-- **Email.** `NotificationEmail` subscribes one address to the `terrarunner-notifications` topic; confirm the subscription from the email AWS sends. Add more subscribers to that topic as needed. The plan build emails when a plan waits for approval: the subject gives the workspace and the change counts, and the body lists the changed resources (addresses and actions only), the run, the plan's SHA-256, links to the plan log and the approval, and the `terrarunner approve` command. The apply build emails once the plan is applied. Each workspace's EventBridge rule emails when a run fails. Plans with no changes, check runs and pull-request checks send nothing.
-- **Slack.** In the AWS console, open Amazon Q Developer in chat applications (formerly AWS Chatbot; the console may now send you through Kiro), choose **Configure new client → Slack**, and allow it for your Slack workspace. Slack may ask a Slack admin to approve the app. Then pass the workspace ID (shown on the client's page) and the channel ID (in Slack, the channel's details, at the bottom). For a private channel, type `/invite @Amazon Q` in it. The channel gets CodePipeline's own messages through the `terrarunner-chat` topic when a run needs approval or fails.
+- **Notifications.** Email and Slack get the same messages, from TerraRunner's own builds:
+  - **Plan waiting for approval** (from the plan build): the workspace and change counts in the subject, then the changed resources (addresses and actions only), the run, the plan's SHA-256, links to the plan log and the approval, and the `terrarunner approve` command.
+  - **Applied** (from the apply build), with the same details.
+  - **Run failed**: each workspace's EventBridge rule starts a small notify build (`terrarunner-<ws>-notify`) that says where the run failed and why: who rejected it and their comment, TerraRunner's own error (a stale plan, a branch lock), or the source error. Errors from Terraform/OpenTofu stay in the build log, because they can contain values.
+  - Plans with no changes, check runs and pull-request checks send nothing.
+- **Email.** `NotificationEmail` subscribes one address to the `terrarunner-notifications` topic; confirm the subscription from the email AWS sends. Add more subscribers to that topic as needed.
+- **Slack.** In the AWS console, open Amazon Q Developer in chat applications (formerly AWS Chatbot; the console may now send you through Kiro), choose **Configure new client → Slack**, and allow it for your Slack workspace. Slack may ask a Slack admin to approve the app. Then pass the workspace ID (shown on the client's page) and the channel ID (in Slack, the channel's details, at the bottom). For a private channel, type `/invite @Amazon Q` in it. The channel gets the messages through the `terrarunner-chat` topic.
 - **`StateAdminPrincipalArns`.** These principals, plus TerraRunner's own roles, are the only ones that can read or write state and saved plans. Use this list for break-glass repairs such as `terraform untaint` or `state rm`, and for migrating state in.
 
 Then publish the runner bundle and the templates to the core stack's runner bucket. This prints the template URLs and a console quick-create link:

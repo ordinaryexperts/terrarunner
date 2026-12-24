@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# TerraRunner notifications: the same message to email and to Slack.
+#
+#   NOTIFY_TOPIC_ARN  the core's email topic: plain text with a subject
+#   CHAT_TOPIC_ARN    the core's chat topic: Amazon Q Developer in chat
+#                     applications custom notifications, in Slack markdown
+#
+# terrarunner.sh sources this file for its plan-ready and applied messages.
+# Run directly, "notify.sh failed" is the workspace's notify build, which the
+# workspace's EventBridge rule starts when a run of its main pipeline fails
+# (PIPELINE_NAME, PIPELINE_EXECUTION_ID, WORKSPACE, LOG_GROUP). It says where
+# the run failed and why: who rejected it and their comment, or TerraRunner's
+# own error lines from the failed build. Terraform/OpenTofu's errors stay in
+# the build log, which can contain values.
+
+# notify SUBJECT BODY_FUNCTION [ARGS...]: sends the same message to the email
+# topic (NOTIFY_TOPIC_ARN) as plain text and to the chat topic
+# (CHAT_TOPIC_ARN) as an Amazon Q Developer custom notification in Slack
+# markdown. BODY_FUNCTION writes the body; its first argument is the format
+# ("text" or "slack"), then ARGS. Never fails the run: a lost message mustn't
+# block a plan or an apply.
+notify() {
+  local subject="TerraRunner ${1}" fn=$2 msg
+  shift 2
+  subject="${subject//[$'\n\r']/ }"
+  ((${#subject} > 99)) && subject="${subject:0:96}..."
+  if [[ -n "${NOTIFY_TOPIC_ARN:-}" ]]; then
+    aws sns publish --topic-arn "$NOTIFY_TOPIC_ARN" --subject "$subject" \
+      --message "$("$fn" text "$@")" >/dev/null || log "WARNING: could not send the email notification"
+  fi
+  if [[ -n "${CHAT_TOPIC_ARN:-}" ]]; then
+    msg="$(jq -n --arg title "$subject" --arg body "$("$fn" slack "$@")" \
+      '{version: "1.0", source: "custom",
+        content: {textType: "client-markdown", title: $title, description: $body}}')"
+    aws sns publish --topic-arn "$CHAT_TOPIC_ARN" --message "$msg" >/dev/null ||
+      log "WARNING: could not send the chat notification"
+  fi
+  return 0
+}
+# code FMT TEXT: TEXT as code in Slack, as is in email.
+code() { if [[ $1 == slack ]]; then printf '\x60%s\x60' "$2"; else printf '%s' "$2"; fi; }
+# link FMT LABEL URL: a Slack link, or the label and the URL on its own line.
+link() { if [[ $1 == slack ]]; then printf '<%s|%s>' "$3" "$2"; else printf '%s:\n  %s' "$2" "$3"; fi; }
+# notify_details FMT SUMMARY_JSON: the plan summary, run, hash and changes
+# (addresses and actions only, never attribute values).
+notify_details() {
+  jq -r --arg fmt "$1" '
+    def code: if $fmt == "slack" then "`\(.)`" else . end;
+    # Data sources read again at apply time change nothing: leave them out.
+    [ .changes[] | select(.actions != ["read"]) ] as $c
+    | ($c | length) as $n
+    | "Plan: \(.summary)",
+      "Run: \(.run)",
+      "Plan SHA-256: \(.plan_sha256 | code)",
+      (if $n > 0 then "", "Changes:",
+        ($c[:50][]
+         | (.actions | join(",")) as $a
+         | ({"delete,create": "replace", "create,delete": "replace"}[$a] // $a) as $l
+         | "  \(if $l == "no-op" then (if .importing then "import" else "move" end) else $l end) \(.address | code)"
+           + (if .previous_address then " (moved from \(.previous_address | code))" else "" end)),
+        (if $n > 50 then "  ... and \($n - 50) more (see the plan log)" else empty end)
+      else empty end),
+      (if .build_url == "" then empty
+       elif $fmt == "slack" then "", "<\(.build_url)|The full plan (build log)>"
+       else "", "The full plan (build log):", "  \(.build_url)" end)' "$2"
+}
+console_url() {
+  printf 'https://%s.console.aws.amazon.com/codesuite/codepipeline/pipelines/%s/executions/%s/visualization?region=%s' \
+    "$AWS_REGION" "${PIPELINE_NAME:-terrarunner-$WORKSPACE}" "${PIPELINE_EXECUTION_ID:-}" "$AWS_REGION"
+}
+# Message bodies: FMT SUMMARY_JSON.
+plan_ready_body() {
+  printf '%s (%s %s) has a plan waiting for approval.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
+  notify_details "$1" "$2"
+  printf '\n%s\n' "$(link "$1" "Approve in the console (the approval opens about a minute after this message)" "$(console_url)")"
+  printf 'or, after reviewing the plan:\n  %s\n' \
+    "$(code "$1" "terrarunner approve $WORKSPACE ${PIPELINE_EXECUTION_ID:-} --sha $(jq -r .plan_sha256 "$2")")"
+}
+applied_body() {
+  printf '%s (%s %s) applied its approved plan.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
+  notify_details "$1" "$2"
+  printf '\n%s\n' "$(link "$1" "The run in the console" "$(console_url)")"
+}
+
+# ---- Failed runs -----------------------------------------------------------
+# who ARN: the person in a principal ARN (role session or user name).
+who() { local a="${1:-}"; [[ -n "$a" ]] && printf '%s' "${a##*/}" || printf 'someone'; }
+
+failed_main() {
+  : "${WORKSPACE:?}" "${PIPELINE_NAME:?}" "${PIPELINE_EXECUTION_ID:?}" "${AWS_REGION:?}"
+  local ex acts act stage action build="" kind errors=""
+  ex="$(aws codepipeline get-pipeline-execution --pipeline-name "$PIPELINE_NAME" \
+    --pipeline-execution-id "$PIPELINE_EXECUTION_ID" --output json)"
+  acts="$(aws codepipeline list-action-executions --pipeline-name "$PIPELINE_NAME" \
+    --filter "pipelineExecutionId=$PIPELINE_EXECUTION_ID" --output json)"
+  act="$(jq -c '[.actionExecutionDetails[] | select(.status == "Failed")]
+    | sort_by(.lastUpdateTime) | last // {}' <<<"$acts")"
+  stage="$(jq -r '.stageName // empty' <<<"$act")"
+  action="$(jq -r '.actionName // empty' <<<"$act")"
+  if [[ "$(jq -r '.input.actionTypeId.category // empty' <<<"$act")" == Approval ]]; then
+    kind="approval rejected"
+  elif [[ "$(jq -r '.input.actionTypeId.provider // empty' <<<"$act")" == CodeBuild ]]; then
+    kind="$(tr '[:upper:]' '[:lower:]' <<<"$action") failed"
+    build="$(jq -r '.output.executionResult.externalExecutionId // empty' <<<"$act")"
+  elif [[ -n "$action" ]]; then
+    kind="$(tr '[:upper:]' '[:lower:]' <<<"$stage") failed"
+  else
+    kind="failed"
+  fi
+  if [[ -n "$build" && -n "${LOG_GROUP:-}" ]]; then
+    errors="$(aws logs filter-log-events --log-group-name "$LOG_GROUP" \
+      --log-stream-names "$WORKSPACE/${build#*:}" --filter-pattern '"TERRARUNNER: ERROR:"' \
+      --output json 2>/dev/null | jq -r '[.events[].message | rtrimstr("\n")
+        | sub("^TERRARUNNER: ERROR: "; "")] | unique | .[:5][]' || true)"
+  fi
+  FAILED_EX="$ex" FAILED_ACT="$act" FAILED_KIND="$kind" FAILED_ERRORS="$errors" FAILED_BUILD="$build"
+  notify "${WORKSPACE}: run ${kind}" failed_body
+}
+
+# failed_body FMT
+failed_body() {
+  local fmt=$1 stage action summary url commit msg trigger pushed_branch line
+  stage="$(jq -r '.stageName // empty' <<<"$FAILED_ACT")"
+  action="$(jq -r '.actionName // empty' <<<"$FAILED_ACT")"
+  summary="$(jq -r '.output.executionResult.externalExecutionSummary //
+    .output.executionResult.errorDetails.message // empty' <<<"$FAILED_ACT")"
+  url="$(jq -r '.output.executionResult.externalExecutionUrl // empty' <<<"$FAILED_ACT")"
+  commit="$(jq -r '.pipelineExecution.artifactRevisions[0].revisionId // empty' <<<"$FAILED_EX")"
+  msg="$(jq -r '.pipelineExecution.artifactRevisions[0].revisionSummary // empty
+    | (try (fromjson | .CommitMessage) catch .) // "" | split("\n")[0]' <<<"$FAILED_EX")"
+  trigger="$(jq -r '.pipelineExecution.trigger.triggerType // empty' <<<"$FAILED_EX")"
+  pushed_branch="$(jq -r '.pipelineExecution.trigger.triggerDetail // empty
+    | (try (fromjson | .branchName) catch empty) // empty' <<<"$FAILED_EX")"
+
+  if [[ -n "$stage" ]]; then
+    printf '%s run failed at %s / %s.\n\n' "$WORKSPACE" "$stage" "$action"
+  else
+    printf '%s run failed.\n\n' "$WORKSPACE"
+  fi
+  case "$FAILED_KIND" in
+    "approval rejected")
+      printf 'Rejected by %s' "$(who "$(jq -r '.updatedBy // empty' <<<"$FAILED_ACT")")"
+      if [[ -n "$summary" ]]; then printf ': "%s"\n' "$summary"; else printf '\n'; fi
+      ;;
+    *)
+      if [[ -n "$FAILED_ERRORS" ]]; then
+        printf 'Why:\n'
+        while IFS= read -r line; do printf '  %s\n' "$line"; done <<<"$FAILED_ERRORS"
+      fi
+      if [[ -n "$FAILED_BUILD" ]]; then
+        printf 'Errors from Terraform/OpenTofu are in the build log.\n'
+      elif [[ -z "$FAILED_ERRORS" && -n "$summary" ]]; then
+        printf 'Why: %s\n' "$summary"
+      fi
+      ;;
+  esac
+  printf '\n'
+  if [[ -n "$commit" ]]; then
+    printf 'Run: commit %s' "$(code "$fmt" "${commit:0:12}")"
+    [[ -n "$msg" ]] && printf ' ("%s")' "$msg"
+    case "$trigger" in
+      WebhookV2 | Webhook) printf ', push%s' "${pushed_branch:+ to $pushed_branch}" ;;
+      StartPipelineExecution) printf ', started by hand' ;;
+      CreatePipeline) printf ', pipeline created' ;;
+      "") ;;
+      *) printf ', %s' "$trigger" ;;
+    esac
+    printf '\n'
+  fi
+  printf 'Run ID: %s\n\n' "$(code "$fmt" "$PIPELINE_EXECUTION_ID")"
+  [[ "$url" == *codebuild* ]] && printf '%s\n' "$(link "$fmt" "The build log" "$url")"
+  printf '%s\n' "$(link "$fmt" "The run in the console" "$(console_url)")"
+  printf 'Details:\n  %s\n' "$(code "$fmt" "terrarunner show $WORKSPACE $PIPELINE_EXECUTION_ID")"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  log() { echo "TERRARUNNER: $*"; }
+  case "${1:-}" in
+    failed) failed_main ;;
+    *) echo "usage: notify.sh failed" >&2; exit 2 ;;
+  esac
+fi

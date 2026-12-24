@@ -199,10 +199,12 @@ Resources:
                 Action: codepipeline:GetPipelineExecution
                 Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}"
               - Sid: Notify
-                # Readable emails: plan ready for approval, applied.
+                # Email and Slack: plan ready for approval, applied.
                 Effect: Allow
                 Action: sns:Publish
-                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+                Resource:
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
               # Apply before merge: the plan reads the branch lock, and removes
               # it once the branch is merged; the builds clone the repository.
               - !If
@@ -289,10 +291,12 @@ Resources:
                     - "arn:${AWS::Partition}:iam::${Account}:role/terrarunner-target/${ApplyRoleName}"
                     - Account: !If [SameAccount, !Ref AWS::AccountId, !Ref TargetAccountId]
               - Sid: Notify
-                # Readable emails: plan ready for approval, applied.
+                # Email and Slack: plan ready for approval, applied.
                 Effect: Allow
                 Action: sns:Publish
-                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+                Resource:
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
               # Apply before merge: a branch apply records the branch lock.
               - !If
                 - IsApplyBeforeMerge
@@ -507,6 +511,7 @@ Resources:
           - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
           - { Name: APPROVAL_REQUIRED, Value: !Ref ApprovalRequired }
           - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
+          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -584,6 +589,7 @@ Resources:
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
           - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
           - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
+          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
           - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
       LogsConfig:
         CloudWatchLogs:
@@ -876,29 +882,114 @@ Resources:
         - Key: "terrarunner:pipeline"
           Value: check
 
-  # Notifications. Email: the plan and apply builds publish readable
-  # messages (plan ready for approval, applied) to the core's email topic,
-  # and FailedRunEmail below sends failed runs. Runs with no changes send
-  # nothing. Chat: CodePipeline's own events go to the core's chat topic,
-  # which Slack (Amazon Q Developer in chat applications) formats.
-  Notifications:
-    Type: AWS::CodeStarNotifications::NotificationRule
+  # Notifications, the same message to email (the core's email topic) and
+  # Slack (its chat topic): the plan build when a plan waits for approval,
+  # the apply build once applied, and the notify build below when a run of
+  # the main pipeline fails. Runs with no changes send nothing.
+  NotifyBuildRole:
+    Type: AWS::IAM::Role
     Properties:
-      Name: !Sub "terrarunner-${WorkspaceName}"
-      Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
-      DetailType: FULL
-      EventTypeIds:
-        - codepipeline-pipeline-manual-approval-needed
-        - codepipeline-pipeline-pipeline-execution-failed
-      Targets:
-        - TargetType: SNS
-          TargetAddress: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
+      RoleName: !Sub "terrarunner-${WorkspaceName}-notify"
+      Path: /terrarunner/notify/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: notify
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}-notify/*"
+              # TerraRunner's own error lines from the failed build.
+              - Sid: ReadBuildLogs
+                Effect: Allow
+                Action: logs:FilterLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:*"
+              - Sid: Runner
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/runner/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" }
+              - Sid: ReadRun
+                Effect: Allow
+                Action: [codepipeline:GetPipelineExecution, codepipeline:ListActionExecutions]
+                Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
+              - Sid: Notify
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
 
-  FailedRunEmail:
+  NotifyProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "terrarunner-${WorkspaceName}-notify"
+      Description: !Sub "TerraRunner ${WorkspaceName}: tell email and Slack why a run failed"
+      ServiceRole: !GetAtt NotifyBuildRole.Arn
+      TimeoutInMinutes: 5
+      Artifacts: { Type: NO_ARTIFACTS }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - { Name: WORKSPACE, Value: !Ref WorkspaceName }
+          - { Name: PIPELINE_NAME, Value: !Ref Pipeline }
+          - { Name: LOG_GROUP, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-LogGroup" } }
+          - { Name: RUNNER_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" } }
+          - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
+          - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
+          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
+          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: { "Fn::ImportValue": !Sub "${CoreStackName}-LogGroup" }
+          StreamName: !Sub "${WorkspaceName}-notify"
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          @@BUILDSPEC:notify@@
+
+  FailedRunRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "terrarunner-${WorkspaceName}-failed-run"
+      Path: /terrarunner/notify/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start-notify
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: codebuild:StartBuild
+                Resource: !GetAtt NotifyProject.Arn
+
+  FailedRunRule:
     Type: AWS::Events::Rule
     Properties:
-      Name: !Sub "terrarunner-${WorkspaceName}-failed"
-      Description: !Sub "TerraRunner ${WorkspaceName}: email when a run fails"
+      Name: !Sub "terrarunner-${WorkspaceName}-run-failed"
+      Description: !Sub "TerraRunner ${WorkspaceName}: notify when a run fails"
       EventPattern:
         source: [aws.codepipeline]
         detail-type: [CodePipeline Pipeline Execution State Change]
@@ -906,14 +997,14 @@ Resources:
           pipeline: [!Ref Pipeline]
           state: [FAILED]
       Targets:
-        - Id: email
-          Arn: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+        - Id: notify
+          Arn: !GetAtt NotifyProject.Arn
+          RoleArn: !GetAtt FailedRunRole.Arn
           InputTransformer:
             InputPathsMap:
               execution: $.detail.execution-id
-              region: $.region
-            # EventBridge only takes one quoted line here (no line breaks).
-            InputTemplate: !Sub '"TerraRunner ${WorkspaceName}: run <execution> FAILED. See why (plan or apply errors, a rejected or expired approval, or state that changed since the plan): terrarunner show ${WorkspaceName} <execution> -- or open https://<region>.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/executions/<execution>/visualization?region=<region>"'
+            InputTemplate: |
+              {"environmentVariablesOverride": [{"name": "PIPELINE_EXECUTION_ID", "value": "<execution>", "type": "PLAINTEXT"}]}
 
   # ---- Who can see, run and approve ---------------------------------------
   # Attach to people, groups, SSO permission sets or agents' roles:
