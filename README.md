@@ -37,7 +37,7 @@ It's in the same space as tools like Atlantis, but has nothing to host. Moving w
 - **Check pipelines.** Plan any pushed commit, e.g. a feature branch before merge. They have read-only state access and no apply stage.
 - **Pull-request plans in CI.** Bitbucket Pipelines or GitHub Actions plan every workspace a pull request changes and report the results on the pull request, through an OIDC role that can only run checks.
 - **Variables and secrets** come from SSM Parameter Store.
-- **Notifications** by email or Slack through SNS.
+- **Notifications** by email and Slack: readable emails when a plan is waiting for approval, when it's applied and when a run fails (runs with no changes send nothing), and Slack messages when a run needs approval or fails.
 - **The admin workspace.** Manage all workspaces from one `workspaces.yaml` that TerraRunner itself plans and applies.
 - **A CLI for people, scripts and AI agents** (`bin/terrarunner`), with JSON output.
 
@@ -60,7 +60,7 @@ There are three CloudFormation templates:
 
 | Template | Where | How many | Creates |
 |---|---|---|---|
-| `core.yaml` | tooling account | once | state, artifact and runner buckets; data and logs KMS keys; log group; SNS topic (optional email and Slack); repository connection |
+| `core.yaml` | tooling account | once | state, artifact and runner buckets; data and logs KMS keys; log group; SNS topics for email and Slack (both optional); repository connection |
 | `target-account.yaml` | each target account | once per account (more for different permissions) | `TerraRunnerPlan` (read-only by default) and `TerraRunnerApply` roles |
 | `workspace.yaml` | tooling account | once per workspace | the main pipeline `terrarunner-<ws>`, the check pipeline `terrarunner-<ws>_check`, CodeBuild projects, IAM roles, notification rule, viewer/operator/approver policies |
 
@@ -129,7 +129,8 @@ aws cloudformation deploy --stack-name terrarunner-core \
 
 - **The connection.** Without `ConnectionArn`, the stack creates a connection in **Pending** state. To finish it, go to **Developer Tools → Settings → Connections**, open the connection, choose **Update pending connection**, and install or choose the Bitbucket, GitHub or GitLab app.
 - **More than one provider or organization.** The core stack's connection is the default for every workspace. For repositories elsewhere (another provider, or another GitHub organization or Bitbucket workspace), create another connection in the same region, finish it the same way, and give those workspaces its ARN (`connection` in `workspaces.yaml`, or the workspace stack's `ConnectionArn` parameter). One installation can then run Bitbucket, GitHub and GitLab workspaces side by side.
-- **Slack.** A Slack admin first adds the Amazon Q Developer app (formerly AWS Chatbot) to the Slack workspace, and the workspace must be authorized in this account's Amazon Q Developer in chat applications console. Then pass its workspace ID and channel ID.
+- **Email.** `NotificationEmail` subscribes one address to the `terrarunner-notifications` topic; confirm the subscription from the email AWS sends. Add more subscribers to that topic as needed. The plan build emails when a plan waits for approval: the subject gives the workspace and the change counts, and the body lists the changed resources (addresses and actions only), the run, the plan's SHA-256, links to the plan log and the approval, and the `terrarunner approve` command. The apply build emails once the plan is applied. Each workspace's EventBridge rule emails when a run fails. Plans with no changes, check runs and pull-request checks send nothing.
+- **Slack.** In the AWS console, open Amazon Q Developer in chat applications (formerly AWS Chatbot; the console may now send you through Kiro), choose **Configure new client → Slack**, and allow it for your Slack workspace. Slack may ask a Slack admin to approve the app. Then pass the workspace ID (shown on the client's page) and the channel ID (in Slack, the channel's details, at the bottom). For a private channel, type `/invite @Amazon Q` in it. The channel gets CodePipeline's own messages through the `terrarunner-chat` topic when a run needs approval or fails.
 - **`StateAdminPrincipalArns`.** These principals, plus TerraRunner's own roles, are the only ones that can read or write state and saved plans. Use this list for break-glass repairs such as `terraform untaint` or `state rm`, and for migrating state in.
 
 Then publish the runner bundle and the templates to the core stack's runner bucket. This prints the template URLs and a console quick-create link:
@@ -208,7 +209,14 @@ provider "aws" {} # region and credentials come from the pipeline
   - The plan covers only those resources and what they depend on. The approval message starts with `Run: TARGETED: ...` or `REPLACE: ...`, and apply runs exactly that saved plan.
   - Values that aren't resource addresses fail the plan. Push-triggered runs never use run options.
   - Targeting is for exceptional cases (Terraform and OpenTofu both warn about it). After a targeted apply, the next full run shows the remaining changes.
-- **Upgrading TerraRunner.** Run `make publish`, point `workspace_template_url` at the new version, and approve the admin plan, which shows N to change. If `target-account.yaml` changed, update those stacks too, from the local `build/templates/target-account.yaml` as in the install steps: other accounts can't read the template URL in the tooling account's runner bucket.
+- **Upgrading TerraRunner.** Run `make publish`. If `core.yaml` changed, update the core stack first (`aws cloudformation update-stack --stack-name terrarunner-core --template-url <the new core.yaml URL>` with the same parameter list as below): workspace stacks import its outputs, such as the Slack topic. Then point `workspace_template_url` at the new version, and approve the admin plan, which shows N to change. Then update the admin workspace's own stack, which it doesn't manage (an apply would rebuild the pipeline running it). Keep its parameters; new parameters take their defaults:
+  ```sh
+  aws cloudformation update-stack --stack-name terrarunner-ws-admin \
+    --template-url <the new workspace_template_url> --capabilities CAPABILITY_NAMED_IAM \
+    --parameters $(aws cloudformation describe-stacks --stack-name terrarunner-ws-admin \
+      --query 'Stacks[0].Parameters[].ParameterKey' --output text | xargs -n1 printf 'ParameterKey=%s,UsePreviousValue=true ')
+  ```
+  Until you do, every admin plan warns that the admin stack is behind (a `check` in the example's `main.tf`, which also warns when the stack follows a different repository or branch than `terraform.tfvars`). If `target-account.yaml` changed, update those stacks too, from the local `build/templates/target-account.yaml` as in the install steps: other accounts can't read the template URL in the tooling account's runner bucket.
 - **Changing the branch or repository.** Change `branch` or `repository` in the admin workspace's `terraform.tfvars` (or one workspace's entry in `workspaces.yaml`) and approve the admin plan. Each workspace's pipelines then follow the new branch. Update the admin workspace's own stack with the CLI (its `Branch` and `RepositoryId` parameters), because it doesn't manage itself. Push the admin change to the branch the admin pipeline follows at that moment.
 
 ## Multi-team installs

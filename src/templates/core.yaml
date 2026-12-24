@@ -301,8 +301,10 @@ Resources:
       KmsKeyId: !GetAtt LogsKey.Arn
 
   # ---- Notifications ------------------------------------------------------
-  # Pipeline notification rules publish here: approval needed, run failed,
-  # run succeeded. Messages carry names and links, never plan contents.
+  # Email: TerraRunner's builds publish readable messages here (plan ready
+  # for approval, applied), and each workspace's EventBridge rule publishes
+  # failed runs. Messages carry names, links and changed resource addresses,
+  # never attribute values.
   NotificationTopic:
     Type: AWS::SNS::Topic
     Properties:
@@ -324,11 +326,53 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: FailedRunRules
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: "*"
             Action: sns:Publish
             Resource: !Ref NotificationTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # Chat: pipeline notification rules publish CodePipeline's own events here
+  # (approval needed, run failed), which Amazon Q Developer in chat
+  # applications shows as formatted Slack messages. Kept apart from the email
+  # topic so email subscribers never get that JSON.
+  ChatTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: terrarunner-chat
+      DisplayName: TerraRunner
+
+  ChatTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref ChatTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CodeStarNotifications
+            Effect: Allow
+            Principal: { Service: codestar-notifications.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref ChatTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref ChatTopic
             Condition:
               Bool:
                 aws:SecureTransport: "false"
@@ -364,7 +408,7 @@ Resources:
       SlackChannelId: !Ref SlackChannelId
       IamRoleArn: !GetAtt SlackChannelRole.Arn
       GuardrailPolicies: [!Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"]
-      SnsTopicArns: [!Ref NotificationTopic]
+      SnsTopicArns: [!Ref ChatTopic]
       LoggingLevel: ERROR
 
   # ---- Source -------------------------------------------------------------
@@ -402,6 +446,9 @@ Outputs:
   NotificationTopicArn:
     Value: !Ref NotificationTopic
     Export: { Name: !Sub "${AWS::StackName}-NotificationTopicArn" }
+  ChatTopicArn:
+    Value: !Ref ChatTopic
+    Export: { Name: !Sub "${AWS::StackName}-ChatTopicArn" }
   ConnectionArn:
     Value: !If [CreateConnection, !Ref Connection, !Ref ConnectionArn]
     Export: { Name: !Sub "${AWS::StackName}-ConnectionArn" }

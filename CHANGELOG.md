@@ -17,13 +17,16 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - Run options: `-target` and `-replace` addresses on runs started by hand.
 - Runs of a commit that isn't the head of the workspace's branch (another branch, a tag or an older commit) are flagged `NOT THE HEAD OF <branch>` in the approval message, `terrarunner show` and the plan log.
 - Check pipelines (`terrarunner-<ws>_check`): plan-only runs of any pushed commit, with read-only state access.
-- Variables and secrets from SSM Parameter Store, and notifications by email or Slack through SNS.
+- Variables and secrets from SSM Parameter Store.
+- Notifications. Readable emails from the plan and apply builds (plan waiting for approval, with the change list, hash and approve command; plan applied) and from an EventBridge rule for failed runs, on the `terrarunner-notifications` topic. Runs with no changes send nothing. Slack messages for approvals and failed runs come from CodePipeline's notification rule on a separate `terrarunner-chat` topic, so email never gets its JSON.
+- Plans whose only changes are data sources read again at apply time (such as scoped data sources in `check` blocks) count as no changes: they don't wait for approval or run Apply.
 - The admin workspace: manage all workspaces from one `workspaces.yaml`.
 - The `bin/terrarunner` CLI with JSON output. `--ref` takes a full commit SHA, or a branch or tag name looked up with `git ls-remote`.
 - A Claude Code skill for agents that use the CLI.
 - Pull-request plans in CI: `bin/terrarunner-pr-check` plans every workspace a pull request changes in the check pipelines and reports on the pull request (Bitbucket Code Insights reports, or a GitHub comment). `ci-access.yaml` makes the OIDC role it uses, which can only run checks. `terrarunner affected` lists the workspaces a set of changed files triggers. `make publish` also uploads the CLI to `s3://<runner bucket>/cli/<version>/`. Examples in `examples/ci/`.
 - Apply before merge: `apply_before_merge: true` (the workspace stack's `ApplyBeforeMerge`) applies changes from their branch before merge. A branch must contain the head of the workspace's branch, a branch apply locks the workspace to that branch until it's merged (or removed with the new `terrarunner unlock`), and `terrarunner status` shows the lock. The main pipeline's source becomes a full clone for these workspaces.
 - The README explains how to install the CLI.
+- The admin workspace example warns in every plan when its own stack is behind `workspace_template_url`, or follows a different repository or branch; the README's upgrade steps now include updating that stack.
 - Workspaces on more than one provider or organization: `workspace.yaml` takes an optional `ConnectionArn` (`connection` in the admin workspace's `workspaces.yaml`); without it, a workspace uses the core stack's connection.
 - A README section on multi-team installs: how to keep teams apart today, and the planned team support.
 - A README section on applying before merge: the risks of applying from a branch today, and the planned `apply_before_merge` workspaces.

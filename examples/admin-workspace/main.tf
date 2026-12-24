@@ -36,6 +36,12 @@ variable "apply_before_merge" {
   description = "Whether workspaces apply from their branch before merge, unless they set their own (see the README)."
 }
 
+variable "admin_stack_name" {
+  type        = string
+  default     = "terrarunner-ws-admin"
+  description = "This admin workspace's own stack. It isn't managed here, but the plan warns when it falls behind (see check below)."
+}
+
 variable "core_stack_name" {
   type    = string
   default = "terrarunner-core"
@@ -93,4 +99,31 @@ resource "aws_cloudformation_stack" "workspace" {
 
 output "pipelines" {
   value = { for k, s in aws_cloudformation_stack.workspace : k => s.outputs["PipelineName"] }
+}
+
+# This workspace doesn't manage its own stack: an apply would rebuild the
+# pipeline and roles that are running it, and one bad change could leave no
+# working admin pipeline to fix it with. Instead, every plan warns (without
+# failing) when the stack is behind workspace_template_url, or follows a
+# different repository or branch than the defaults here. Update it as the
+# README's "Upgrading TerraRunner" says.
+locals {
+  template_version = try(regex("/templates/([^/]+)/workspace\\.yaml$", var.workspace_template_url)[0], "")
+}
+
+check "admin_stack_up_to_date" {
+  data "aws_cloudformation_stack" "admin" {
+    name = var.admin_stack_name
+  }
+
+  assert {
+    condition     = local.template_version == "" || try(data.aws_cloudformation_stack.admin.outputs["Version"], "") == local.template_version
+    error_message = "The admin workspace's own stack ${var.admin_stack_name} is on TerraRunner ${try(data.aws_cloudformation_stack.admin.outputs["Version"], "unknown")}, but workspace_template_url is ${local.template_version}. It doesn't manage itself: update it with the template URL, keeping its parameters (README, \"Upgrading TerraRunner\")."
+  }
+
+  assert {
+    condition = (try(data.aws_cloudformation_stack.admin.parameters["RepositoryId"], var.repository) == var.repository
+    && try(data.aws_cloudformation_stack.admin.parameters["Branch"], var.branch) == var.branch)
+    error_message = "The admin workspace's own stack ${var.admin_stack_name} follows ${try(data.aws_cloudformation_stack.admin.parameters["RepositoryId"], "?")} branch ${try(data.aws_cloudformation_stack.admin.parameters["Branch"], "?")}, not the defaults here (${var.repository} branch ${var.branch}). If that's not intended, update its RepositoryId and Branch parameters (README, \"Changing the branch or repository\")."
+  }
 }

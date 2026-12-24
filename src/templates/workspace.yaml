@@ -198,6 +198,11 @@ Resources:
                 Effect: Allow
                 Action: codepipeline:GetPipelineExecution
                 Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}"
+              - Sid: Notify
+                # Readable emails: plan ready for approval, applied.
+                Effect: Allow
+                Action: sns:Publish
+                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
               # Apply before merge: the plan reads the branch lock, and removes
               # it once the branch is merged; the builds clone the repository.
               - !If
@@ -283,6 +288,11 @@ Resources:
                   - !Sub
                     - "arn:${AWS::Partition}:iam::${Account}:role/terrarunner-target/${ApplyRoleName}"
                     - Account: !If [SameAccount, !Ref AWS::AccountId, !Ref TargetAccountId]
+              - Sid: Notify
+                # Readable emails: plan ready for approval, applied.
+                Effect: Allow
+                Action: sns:Publish
+                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
               # Apply before merge: a branch apply records the branch lock.
               - !If
                 - IsApplyBeforeMerge
@@ -495,6 +505,8 @@ Resources:
           - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
           - { Name: BRANCH, Value: !Ref Branch }
           - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
+          - { Name: APPROVAL_REQUIRED, Value: !Ref ApprovalRequired }
+          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -571,6 +583,8 @@ Resources:
           - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
           - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
+          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
+          - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -804,7 +818,7 @@ Resources:
               Configuration:
                 ProjectName: !Ref ApplyProject
                 PrimarySource: SourceOutput
-                EnvironmentVariables: '[{"name":"EXPECTED_PLAN_SHA256","value":"#{Plan.PLAN_SHA256}","type":"PLAINTEXT"}]'
+                EnvironmentVariables: '[{"name":"EXPECTED_PLAN_SHA256","value":"#{Plan.PLAN_SHA256}","type":"PLAINTEXT"},{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
       Tags:
         - Key: "terrarunner:workspace"
           Value: !Ref WorkspaceName
@@ -862,6 +876,11 @@ Resources:
         - Key: "terrarunner:pipeline"
           Value: check
 
+  # Notifications. Email: the plan and apply builds publish readable
+  # messages (plan ready for approval, applied) to the core's email topic,
+  # and FailedRunEmail below sends failed runs. Runs with no changes send
+  # nothing. Chat: CodePipeline's own events go to the core's chat topic,
+  # which Slack (Amazon Q Developer in chat applications) formats.
   Notifications:
     Type: AWS::CodeStarNotifications::NotificationRule
     Properties:
@@ -871,10 +890,30 @@ Resources:
       EventTypeIds:
         - codepipeline-pipeline-manual-approval-needed
         - codepipeline-pipeline-pipeline-execution-failed
-        - codepipeline-pipeline-pipeline-execution-succeeded
       Targets:
         - TargetType: SNS
-          TargetAddress: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+          TargetAddress: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
+
+  FailedRunEmail:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "terrarunner-${WorkspaceName}-failed"
+      Description: !Sub "TerraRunner ${WorkspaceName}: email when a run fails"
+      EventPattern:
+        source: [aws.codepipeline]
+        detail-type: [CodePipeline Pipeline Execution State Change]
+        detail:
+          pipeline: [!Ref Pipeline]
+          state: [FAILED]
+      Targets:
+        - Id: email
+          Arn: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+          InputTransformer:
+            InputPathsMap:
+              execution: $.detail.execution-id
+              region: $.region
+            # EventBridge only takes one quoted line here (no line breaks).
+            InputTemplate: !Sub '"TerraRunner ${WorkspaceName}: run <execution> FAILED. See why (plan or apply errors, a rejected or expired approval, or state that changed since the plan): terrarunner show ${WorkspaceName} <execution> -- or open https://<region>.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/executions/<execution>/visualization?region=<region>"'
 
   # ---- Who can see, run and approve ---------------------------------------
   # Attach to people, groups, SSO permission sets or agents' roles:
