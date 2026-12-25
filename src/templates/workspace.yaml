@@ -165,11 +165,21 @@ Resources:
                 Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
-              - Sid: Artifacts
+              # CodePipeline's keys are <pipeline, cut to 20 characters>/<artifact,
+              # cut to 10>/<random>: they can't separate workspaces, but they
+              # separate sources from plans. Workspace code runs with this
+              # role, so it must never write a source or read a plan.
+              - Sid: ReadSource
                 Effect: Allow
-                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Action: [s3:GetObject, s3:GetObjectVersion]
                 Resource: !Sub
-                  - "arn:${AWS::Partition}:s3:::${Bucket}/*"
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/*/SourceOutp/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-ArtifactBucket" }
+              - Sid: WritePlan
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/*/PlanOutput/*"
                   - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-ArtifactBucket" }
               - Sid: Runner
                 Effect: Allow
@@ -218,8 +228,21 @@ Resources:
                 - IsApplyBeforeMerge
                 - Sid: Clone
                   Effect: Allow
-                  Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                  Action: codeconnections:UseConnection
                   Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                  Condition:
+                    StringEquals:
+                      codeconnections:FullRepositoryId: !Ref RepositoryId
+                - !Ref AWS::NoValue
+              - !If
+                - IsApplyBeforeMerge
+                - Sid: CloneLegacy
+                  Effect: Allow
+                  Action: codestar-connections:UseConnection
+                  Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                  Condition:
+                    StringEquals:
+                      codestar-connections:FullRepositoryId: !Ref RepositoryId
                 - !Ref AWS::NoValue
               - Sid: AssumeWorkspaceRoles
                 Effect: Allow
@@ -309,8 +332,21 @@ Resources:
                 - IsApplyBeforeMerge
                 - Sid: Clone
                   Effect: Allow
-                  Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                  Action: codeconnections:UseConnection
                   Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                  Condition:
+                    StringEquals:
+                      codeconnections:FullRepositoryId: !Ref RepositoryId
+                - !Ref AWS::NoValue
+              - !If
+                - IsApplyBeforeMerge
+                - Sid: CloneLegacy
+                  Effect: Allow
+                  Action: codestar-connections:UseConnection
+                  Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                  Condition:
+                    StringEquals:
+                      codestar-connections:FullRepositoryId: !Ref RepositoryId
                 - !Ref AWS::NoValue
 
   # Only this workspace's state key (plus read-only access to the state of
@@ -390,11 +426,15 @@ Resources:
                 Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
-              - Sid: Artifacts
+              # CodePipeline's keys are <pipeline, cut to 20 characters>/<artifact,
+              # cut to 10>/<random>: they can't separate workspaces, but they
+              # separate sources from plans. Workspace code runs with this
+              # role, so it must never write a source or read a plan.
+              - Sid: ReadSource
                 Effect: Allow
-                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Action: [s3:GetObject, s3:GetObjectVersion]
                 Resource: !Sub
-                  - "arn:${AWS::Partition}:s3:::${Bucket}/*"
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/*/SourceOutp/*"
                   - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-ArtifactBucket" }
               - Sid: Runner
                 Effect: Allow
@@ -404,7 +444,7 @@ Resources:
                   - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" }
               - Sid: DataKey
                 Effect: Allow
-                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey*, kms:DescribeKey]
+                Action: [kms:Decrypt, kms:DescribeKey]
                 Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-DataKeyArn" }
               - Sid: Variables
                 Effect: Allow
@@ -639,9 +679,99 @@ Resources:
       Source:
         Type: CODEPIPELINE
         BuildSpec: |
-          @@BUILDSPEC:plan@@
+          @@BUILDSPEC:check@@
 
   # ---- Pipelines ----------------------------------------------------------
+  # Decides whether a run needs a person, and describes it to the approver.
+  # Never runs anything from the repository (see gate.sh).
+  GateBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "terrarunner-${WorkspaceName}-gate"
+      Path: /terrarunner/gate/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: gate
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
+              - Sid: ReadBranchHead
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/*/BranchHead/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-ArtifactBucket" }
+              - Sid: Runner
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/runner/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" }
+              - Sid: DataKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:DescribeKey]
+                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-DataKeyArn" }
+              - Sid: ReadRun
+                Effect: Allow
+                Action: codepipeline:GetPipelineExecution
+                Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}"
+              - Sid: Clone
+                Effect: Allow
+                Action: codeconnections:UseConnection
+                Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                Condition:
+                  StringEquals:
+                    codeconnections:FullRepositoryId: !Ref RepositoryId
+              - Sid: CloneLegacy
+                Effect: Allow
+                Action: codestar-connections:UseConnection
+                Resource: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                Condition:
+                  StringEquals:
+                    codestar-connections:FullRepositoryId: !Ref RepositoryId
+
+  GateProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "terrarunner-${WorkspaceName}-gate"
+      Description: !Sub "TerraRunner ${WorkspaceName}: decide whether a run needs approval"
+      ServiceRole: !GetAtt GateBuildRole.Arn
+      EncryptionKey: { "Fn::ImportValue": !Sub "${CoreStackName}-DataKeyArn" }
+      TimeoutInMinutes: 10
+      Artifacts: { Type: CODEPIPELINE }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
+          - { Name: BRANCH, Value: !Ref Branch }
+          - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
+          - { Name: RUNNER_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" } }
+          - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
+          - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: { "Fn::ImportValue": !Sub "${CoreStackName}-LogGroup" }
+          StreamName: !Ref WorkspaceName
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          @@BUILDSPEC:gate@@
+
   PipelineRole:
     Type: AWS::IAM::Role
     Properties:
@@ -678,7 +808,7 @@ Resources:
               - Sid: Builds
                 Effect: Allow
                 Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
-                Resource: [!GetAtt PlanProject.Arn, !GetAtt VerifyProject.Arn, !GetAtt ApplyProject.Arn, !GetAtt CheckProject.Arn]
+                Resource: [!GetAtt GateProject.Arn, !GetAtt PlanProject.Arn, !GetAtt VerifyProject.Arn, !GetAtt ApplyProject.Arn, !GetAtt CheckProject.Arn]
               - Sid: Source
                 Effect: Allow
                 Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
@@ -741,9 +871,9 @@ Resources:
                 # Apply before merge needs the git history in the builds.
                 OutputArtifactFormat: !If [IsApplyBeforeMerge, CODEBUILD_CLONE_REF, CODE_ZIP]
               OutputArtifacts: [{ Name: SourceOutput }]
-            # The branch's head when the run starts. Runs started by hand can
-            # override Source's commit but not this one, so the plan can flag
-            # a commit that isn't the head (another branch, or an older one).
+            # A clone for the gate, which reads the branch's real head from it
+            # to flag runs of any other commit. The revision itself isn't
+            # trusted: a run started by hand can override it, like Source's.
             - Name: BranchHead
               Namespace: BranchHead
               ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
@@ -752,9 +882,17 @@ Resources:
                 FullRepositoryId: !Ref RepositoryId
                 BranchName: !Ref Branch
                 DetectChanges: false
+                OutputArtifactFormat: CODEBUILD_CLONE_REF
               OutputArtifacts: [{ Name: BranchHeadOutput }]
         - Name: Plan
           Actions:
+            - Name: Gate
+              Namespace: Gate
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              InputArtifacts: [{ Name: BranchHeadOutput }]
+              Configuration:
+                ProjectName: !Ref GateProject
+                EnvironmentVariables: '[{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
             - Name: Plan
               Namespace: Plan
               ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
@@ -777,7 +915,14 @@ Resources:
                     - Name: ManualRun
                       RuleTypeId: { Category: Rule, Owner: AWS, Provider: VariableCheck, Version: "1" }
                       Configuration:
-                        Variable: "#{Plan.APPROVE_MANUAL_RUN}"
+                        Variable: "#{Gate.MANUAL_RUN}"
+                        Value: "false"
+                        Operator: NE
+                    # The Apply stage skips on the same value.
+                    - Name: HasChanges
+                      RuleTypeId: { Category: Rule, Owner: AWS, Provider: VariableCheck, Version: "1" }
+                      Configuration:
+                        Variable: "#{Plan.HAS_CHANGES}"
                         Value: "true"
                         Operator: EQ
             Actions:
@@ -785,7 +930,7 @@ Resources:
                 ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: "1" }
                 TimeoutInMinutes: !Ref ApprovalTimeoutMinutes
                 Configuration:
-                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}) auto-applies only push-triggered full runs; this run needs approval. Run: #{Plan.RUN_OPTIONS}; #{Plan.RUN_SOURCE}. #{Plan.SUMMARY}. Plan sha256 #{Plan.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
+                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}) auto-applies only push-triggered full runs; this run needs approval. Run: #{Gate.RUN_OPTIONS}; #{Gate.RUN_SOURCE}. #{Plan.SUMMARY}. Plan sha256 #{Plan.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
                   ExternalEntityLink: "#{Plan.BUILD_URL}"
         - Name: Apply
           # Plans with no changes skip this stage: nobody is asked to approve.
@@ -814,7 +959,7 @@ Resources:
                 ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: "1" }
                 TimeoutInMinutes: !Ref ApprovalTimeoutMinutes
                 Configuration:
-                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}): #{Plan.SUMMARY}. Run: #{Plan.RUN_OPTIONS}; #{Plan.RUN_SOURCE}. Plan sha256 #{Plan.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
+                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}): #{Plan.SUMMARY}. Run: #{Gate.RUN_OPTIONS}; #{Gate.RUN_SOURCE}. Plan sha256 #{Plan.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
                   ExternalEntityLink: "#{Plan.BUILD_URL}"
               - !Ref AWS::NoValue
             - Name: Apply
@@ -824,7 +969,7 @@ Resources:
               Configuration:
                 ProjectName: !Ref ApplyProject
                 PrimarySource: SourceOutput
-                EnvironmentVariables: '[{"name":"EXPECTED_PLAN_SHA256","value":"#{Plan.PLAN_SHA256}","type":"PLAINTEXT"},{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
+                EnvironmentVariables: '[{"name":"EXPECTED_PLAN_SHA256","value":"#{Plan.PLAN_SHA256}","type":"PLAINTEXT"},{"name":"EXPECTED_INPUTS_SHA256","value":"#{Plan.INPUTS_SHA256}","type":"PLAINTEXT"},{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
       Tags:
         - Key: "terrarunner:workspace"
           Value: !Ref WorkspaceName
@@ -872,7 +1017,6 @@ Resources:
               Namespace: Plan
               ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
               InputArtifacts: [{ Name: SourceOutput }]
-              OutputArtifacts: [{ Name: PlanOutput }]
               Configuration:
                 ProjectName: !Ref CheckProject
                 EnvironmentVariables: '[{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
@@ -1037,7 +1181,7 @@ Resources:
           - Sid: Builds
             Effect: Allow
             Action: [codebuild:BatchGetBuilds, codebuild:ListBuildsForProject, codebuild:BatchGetProjects]
-            Resource: [!GetAtt PlanProject.Arn, !GetAtt VerifyProject.Arn, !GetAtt ApplyProject.Arn, !GetAtt CheckProject.Arn]
+            Resource: [!GetAtt GateProject.Arn, !GetAtt PlanProject.Arn, !GetAtt VerifyProject.Arn, !GetAtt ApplyProject.Arn, !GetAtt CheckProject.Arn]
           - Sid: Connection
             # Read-only: lets the CLI find the repository's host to resolve a
             # branch or tag (--ref) with git.

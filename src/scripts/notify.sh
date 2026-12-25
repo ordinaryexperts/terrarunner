@@ -20,7 +20,7 @@
 # ("text" or "slack"), then ARGS. Never fails the run: a lost message mustn't
 # block a plan or an apply.
 notify() {
-  local subject="TerraRunner ${1}" fn=$2 msg
+  local subject="TerraRunner ${1}" fn=$2 msg icon=""
   shift 2
   subject="${subject//[$'\n\r']/ }"
   ((${#subject} > 99)) && subject="${subject:0:96}..."
@@ -29,7 +29,13 @@ notify() {
       --message "$("$fn" text "$@")" >/dev/null || log "WARNING: could not send the email notification"
   fi
   if [[ -n "${CHAT_TOPIC_ARN:-}" ]]; then
-    msg="$(jq -n --arg title "$subject" --arg body "$("$fn" slack "$@")" \
+    # Email subjects must be ASCII; Slack titles also get an icon.
+    case "$subject" in
+      *" SUCCEEDED"*) icon="✅ " ;;
+      *" FAILED"* | *" REJECTED"*) icon="❌ " ;;
+      *" APPROVAL NEEDED"*) icon="⏳ " ;;
+    esac
+    msg="$(jq -n --arg title "$icon$subject" --arg body "$("$fn" slack "$@")" \
       '{version: "1.0", source: "custom",
         content: {textType: "client-markdown", title: $title, description: $body}}')"
     aws sns publish --topic-arn "$CHAT_TOPIC_ARN" --message "$msg" >/dev/null ||
@@ -41,15 +47,21 @@ notify() {
 code() { if [[ $1 == slack ]]; then printf '\x60%s\x60' "$2"; else printf '%s' "$2"; fi; }
 # link FMT LABEL URL: a Slack link, or the label and the URL on its own line.
 link() { if [[ $1 == slack ]]; then printf '<%s|%s>' "$3" "$2"; else printf '%s:\n  %s' "$2" "$3"; fi; }
-# notify_details FMT SUMMARY_JSON: the plan summary, run, hash and changes
+# done_summary SUMMARY: "1 to add, ..." as what an apply did: "1 added, ...".
+done_summary() { sed 's/to add/added/; s/to change/changed/; s/to destroy/destroyed/' <<<"$1"; }
+# notify_details FMT SUMMARY_JSON [applied]: the plan summary (or, once
+# applied, what was done), run, hash and changes
 # (addresses and actions only, never attribute values).
 notify_details() {
-  jq -r --arg fmt "$1" '
+  local first
+  first="Plan: $(jq -r .summary "$2")"
+  [[ "${3:-}" != applied ]] || first="Applied: $(done_summary "$(jq -r .summary "$2")")"
+  jq -r --arg fmt "$1" --arg first "$first" '
     def code: if $fmt == "slack" then "`\(.)`" else . end;
     # Data sources read again at apply time change nothing: leave them out.
     [ .changes[] | select(.actions != ["read"]) ] as $c
     | ($c | length) as $n
-    | "Plan: \(.summary)",
+    | $first,
       "Run: \(.run)",
       "Plan SHA-256: \(.plan_sha256 | code)",
       (if $n > 0 then "", "Changes:",
@@ -70,15 +82,15 @@ console_url() {
 }
 # Message bodies: FMT SUMMARY_JSON.
 plan_ready_body() {
-  printf '%s (%s %s) has a plan waiting for approval.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
+  printf '%s (%s %s) has a plan waiting for approval. Nothing is applied yet.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
   notify_details "$1" "$2"
   printf '\n%s\n' "$(link "$1" "Approve in the console (the approval opens about a minute after this message)" "$(console_url)")"
   printf 'or, after reviewing the plan:\n  %s\n' \
     "$(code "$1" "terrarunner approve $WORKSPACE ${PIPELINE_EXECUTION_ID:-} --sha $(jq -r .plan_sha256 "$2")")"
 }
 applied_body() {
-  printf '%s (%s %s) applied its approved plan.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
-  notify_details "$1" "$2"
+  printf 'SUCCEEDED: %s (%s %s) applied all the changes in its plan.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
+  notify_details "$1" "$2" applied
   printf '\n%s\n' "$(link "$1" "The run in the console" "$(console_url)")"
 }
 
@@ -114,7 +126,8 @@ failed_main() {
         | sub("^TERRARUNNER: ERROR: "; "")] | unique | .[:5][]' || true)"
   fi
   FAILED_EX="$ex" FAILED_ACT="$act" FAILED_KIND="$kind" FAILED_ERRORS="$errors" FAILED_BUILD="$build"
-  notify "${WORKSPACE}: run ${kind}" failed_body
+  [[ "$kind" != failed ]] || kind="run failed"
+  notify "${WORKSPACE}: $(tr '[:lower:]' '[:upper:]' <<<"$kind")" failed_body
 }
 
 # failed_body FMT
@@ -133,9 +146,16 @@ failed_body() {
     | (try (fromjson | .branchName) catch empty) // empty' <<<"$FAILED_EX")"
 
   if [[ -n "$stage" ]]; then
-    printf '%s run failed at %s / %s.\n\n' "$WORKSPACE" "$stage" "$action"
+    printf '%s: %s, at %s / %s.' "$([[ "$FAILED_KIND" == "approval rejected" ]] && echo REJECTED || echo FAILED)" \
+      "$WORKSPACE" "$stage" "$action"
   else
-    printf '%s run failed.\n\n' "$WORKSPACE"
+    printf 'FAILED: %s.' "$WORKSPACE"
+  fi
+  # Only the Apply action changes anything.
+  if [[ "$action" == Apply ]]; then
+    printf ' Some changes may have been applied: check the build log.\n\n'
+  else
+    printf ' Nothing was applied.\n\n'
   fi
   case "$FAILED_KIND" in
     "approval rejected")

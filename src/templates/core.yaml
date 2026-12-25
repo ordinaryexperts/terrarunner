@@ -257,6 +257,36 @@ Resources:
                     - - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/*"
                       - !Join [",", !Ref StateAdminPrincipalArns]
 
+          # Plan and check builds run workspace code, check builds even unmerged
+          # code. Whatever their roles allow: checks write nothing, plans write
+          # only plans, and neither reads saved plans.
+          - Sid: ChecksWriteNothing
+            Effect: Deny
+            Principal: "*"
+            Action: [s3:PutObject*, s3:DeleteObject*]
+            Resource: !Sub "${ArtifactBucket.Arn}/*"
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/check/*"
+          - Sid: PlansWriteOnlyPlans
+            Effect: Deny
+            Principal: "*"
+            Action: [s3:PutObject*, s3:DeleteObject*]
+            NotResource: !Sub "${ArtifactBucket.Arn}/*/PlanOutput/*"
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/plan/*"
+          - Sid: PlansAndChecksReadOnlySources
+            Effect: Deny
+            Principal: "*"
+            Action: s3:GetObject*
+            NotResource: !Sub "${ArtifactBucket.Arn}/*/SourceOutp/*"
+            Condition:
+              ArnLike:
+                aws:PrincipalArn:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/plan/*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/check/*"
+
   # Runner bundle and packaged templates, written by `make publish`.
   RunnerBucket:
     Type: AWS::S3::Bucket

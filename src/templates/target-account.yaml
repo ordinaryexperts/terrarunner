@@ -72,6 +72,37 @@ Resources:
                         - "arn:*:iam::*:role/terrarunner/check/terrarunner-${Names}_check"
                         - Names: !Join ["_check,arn:*:iam::*:role/terrarunner/check/terrarunner-", !Ref AllowedWorkspaces]
       ManagedPolicyArns: !Ref PlanPolicyArns
+      # Plans and checks run workspace code, checks even unmerged code. In the
+      # tooling account, ReadOnlyAccess would let them read every workspace's
+      # variables, saved plans and plan logs. A workspace gets its own
+      # variables from its build, not through this role.
+      Policies:
+        - PolicyName: terrarunner-private
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Variables
+                Effect: Deny
+                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParameterHistory, ssm:GetParametersByPath]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner"
+                  - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner/*"
+              # Reading a path returns everything below it, even parameters
+              # that are denied by name: deny reading from the root too.
+              - Sid: VariablesFromTheRoot
+                Effect: Deny
+                Action: ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/"
+              - Sid: StateAndPlans
+                Effect: Deny
+                Action: s3:GetObject*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::terrarunner-state-*/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::terrarunner-artifacts-*/*"
+              - Sid: PlanLogs
+                Effect: Deny
+                Action: [logs:GetLogEvents, logs:FilterLogEvents, logs:GetLogRecord, logs:StartQuery, logs:StartLiveTail, logs:Unmask]
+                Resource: !Sub "arn:${AWS::Partition}:logs:*:*:log-group:/terrarunner/*"
       Tags: [{ Key: terrarunner, Value: plan }]
 
   ApplyRole:
@@ -118,6 +149,7 @@ Resources:
               - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner/*"
               - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-target/*"
               - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-chat/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-ci/*"
               - !Sub "arn:${AWS::Partition}:iam::*:policy/terrarunner/*"
               - !Sub "arn:${AWS::Partition}:iam::*:policy/terrarunner-target/*"
           - Sid: TerraRunnerBuckets
@@ -141,9 +173,19 @@ Resources:
             Effect: Deny
             Action: [ssm:*, sns:*, logs:*]
             Resource:
+              - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner"
               - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner/*"
+              - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner-locks/*"
               - !Sub "arn:${AWS::Partition}:sns:*:*:terrarunner-*"
               - !Sub "arn:${AWS::Partition}:logs:*:*:log-group:/terrarunner/*"
+          - Sid: TerraRunnerVariablesFromTheRoot
+            Effect: Deny
+            Action: ssm:GetParametersByPath
+            Resource: !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/"
+          - Sid: TerraRunnerEvents
+            Effect: Deny
+            NotAction: [events:Describe*, events:List*]
+            Resource: !Sub "arn:${AWS::Partition}:events:*:*:rule/terrarunner-*"
           - Sid: TerraRunnerKeys
             Effect: Deny
             Action: kms:*

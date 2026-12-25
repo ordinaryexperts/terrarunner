@@ -17,12 +17,13 @@ These come from the design. The README's [How it works](README.md#how-it-works) 
 ```sh
 make package   # build/runner.zip and build/templates/*.yaml
 make lint      # cfn-lint, shellcheck, tflint (Docker is used if shellcheck/tflint aren't installed)
+make test      # offline runner tests; needs terraform and tofu (1.10 or later) installed
 make publish   # upload to your core stack's runner bucket (uses AWS_PROFILE / AWS_REGION)
 ```
 
 Deploy only the templates in `build/templates/`. The ones in `src/templates/` contain placeholders that `make package` fills in.
 
-There are no automated tests yet; they're planned. Until then, test a change by deploying to a sandbox account and running real pipelines with both Terraform and OpenTofu. Say what you tested in the pull request.
+`make test` runs the runner's plan and apply steps with real Terraform and OpenTofu, local state and a stand-in AWS CLI (`tests/`). It covers what apply must refuse. It can't cover IAM, KMS, bucket policies or CodePipeline: test those by deploying to a sandbox account and running real pipelines with both tools. Say what you tested in the pull request.
 
 ### Template rules learned the hard way
 
@@ -36,5 +37,5 @@ There are no automated tests yet; they're planned. Until then, test a change by 
 
 - Keep each change focused, and update the README when behaviour changes.
 - Add user-visible changes to the top section of [CHANGELOG.md](CHANGELOG.md). Mark breaking changes **Breaking**, with the upgrade steps.
-- `make lint` must pass.
+- `make lint` and `make test` must pass. Add a test for each thing apply must refuse.
 - By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

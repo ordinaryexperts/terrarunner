@@ -11,6 +11,13 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - CloudFormation templates: `core.yaml` (state, artifact and runner buckets, KMS keys, logs, notifications, repository connection), `target-account.yaml` (plan and apply roles) and `workspace.yaml` (one stack per workspace).
 - Terraform and OpenTofu on equal terms, with exact pinned versions (1.10 or later) checked against the vendor's signature and SHA-256 sums.
 - Saved, encrypted plans pinned by SHA-256. Apply refuses a plan whose hash or state version has changed, or whose workspace variables (SSM) have changed since the plan.
+- Apply also verifies the source and every file of the plan artifact against a digest taken at plan time, before using any of them.
+- Plan and check builds can read only pipeline sources in the artifacts bucket, not saved plans. Plan builds can write only plans, and check builds write nothing. The roles and the bucket policy both enforce it. **Breaking** for installs of an earlier development version: update the core stack and every workspace stack together (checks fail in workspaces that are behind the core stack), and start again any run that was planned before the update.
+- A gate build, which runs no code from the repository, decides whether a run needs approval and describes its commit and run options in the approval. It reads the branch's head from its own clone. Each main-pipeline run has one more short build, beside the plan.
+- Builds can use the repository connection only for their workspace's own repository.
+- Target plan roles are denied reading TerraRunner's variables, state, saved plans and logs. `ProtectTerraRunner` also covers CI roles, branch locks and event rules. Update each target-account stack.
+- Notifications say the outcome first: `APPROVAL NEEDED`, `APPLY SUCCEEDED`, `PLAN FAILED`, `APPLY FAILED` or `APPROVAL REJECTED`, and whether anything was applied.
+- `make test`: offline tests of the runner, the gate and the notifications, with Terraform and OpenTofu.
 - Push-triggered runs from Bitbucket Cloud, GitHub or GitLab through AWS CodeConnections, filtered to each workspace's directory and any extra paths. Each workspace sets its own repository and branch.
 - Cross-account runs with a read-only plan role and a separate apply role. Credentials fail closed: Terraform/OpenTofu sees only the target role's credentials.
 - Approvals through IAM, with viewer, operator and approver policies for each workspace. Optional auto-apply for plain push-triggered runs.

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stand-in for the AWS CLI in the runner tests: answers only what the runner asks.
+case "${1:-} ${2:-}" in
+  "sts get-caller-identity") echo 111122223333 ;;
+  "codepipeline get-pipeline-execution") cat "$TEST_EXECUTION" ;;
+  "ssm get-parameters-by-path") cat "${TEST_PARAMETERS:-/dev/null}" ;;
+  "s3api head-object") echo "${TEST_STATE_VERSION:-v1}" ;;
+  "sns publish") ;;
+  *) echo "tests/bin/aws: unexpected call: $*" >&2; exit 1 ;;
+esac

@@ -3,6 +3,7 @@
 #   make package        build/runner.zip + build/templates/*.yaml
 #   make lint           cfn-lint, shellcheck, tflint (shellcheck and tflint run in Docker
 #                       unless installed locally)
+#   make test           offline runner tests with Terraform and OpenTofu (both must be installed)
 #   make publish        upload the runner, templates and CLI (for CI) to the core stack's runner bucket
 #   make urls           print template URLs and console quick-create links
 #
@@ -18,10 +19,11 @@ VERSION ?= $(shell cat VERSION)$(if $(GIT_SHA),+$(GIT_SHA),-dev)$(if $(GIT_DIRTY
 
 SHELLCHECK ?= $(if $(shell command -v shellcheck),shellcheck,docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.10.0)
 TFLINT ?= $(if $(shell command -v tflint),tflint,docker run --rm -v "$(CURDIR)":/data -w /data ghcr.io/terraform-linters/tflint:v0.55.1)
-SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh src/scripts/notify.sh bin/terrarunner bin/terrarunner-pr-check
+SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh src/scripts/notify.sh src/scripts/gate.sh bin/terrarunner bin/terrarunner-pr-check
+TESTS := tests/runner_test.sh tests/notify_test.sh tests/gate_test.sh tests/bin/aws tests/bin/iac
 CLI := bin/terrarunner bin/terrarunner-pr-check
 
-.PHONY: package lint lint-cfn lint-sh lint-tf publish urls clean version
+.PHONY: package lint lint-cfn lint-sh lint-tf test test-notify test-gate test-terraform test-opentofu publish urls clean version
 
 version:
 	@echo $(VERSION)
@@ -35,10 +37,22 @@ lint-cfn: package
 	cfn-lint build/templates/*.yaml
 
 lint-sh:
-	$(SHELLCHECK) -x $(SCRIPTS)
+	$(SHELLCHECK) -x $(SCRIPTS) $(TESTS)
 
 lint-tf:
 	@for d in examples/*/; do echo "tflint $$d"; $(TFLINT) --chdir="$$d"; done
+
+# No AWS account needed: real Terraform/OpenTofu, local state, a stand-in AWS CLI.
+test: test-notify test-gate test-terraform test-opentofu
+
+test-gate:
+	tests/gate_test.sh
+
+test-notify:
+	tests/notify_test.sh
+
+test-terraform test-opentofu: test-%:
+	tests/runner_test.sh $*
 
 runner_bucket = $(shell aws cloudformation describe-stacks --stack-name $(CORE_STACK) \
   --query "Stacks[0].Outputs[?OutputKey=='RunnerBucket'].OutputValue" --output text)

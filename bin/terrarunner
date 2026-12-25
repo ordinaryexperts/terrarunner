@@ -85,6 +85,14 @@ pipeline_of() {
 }
 
 # The Plan action of an execution: status, output variables, build id.
+# gate_vars PIPELINE EXECUTION: the gate build's own description of a run. It
+# runs no code from the repository, unlike the plan. {} for checks.
+gate_vars() {
+  aws codepipeline list-action-executions --pipeline-name "$1" \
+    --filter "pipelineExecutionId=$2" --output json |
+    jq -c '[.actionExecutionDetails[] | select(.actionName == "Gate")] | sort_by(.startTime) | last
+      | .output.outputVariables // {} | {RUN_SOURCE, RUN_OPTIONS} | with_entries(select(.value != null))'
+}
 plan_action() {
   aws codepipeline list-action-executions --pipeline-name "$1" \
     --filter "pipelineExecutionId=$2" --output json |
@@ -305,12 +313,12 @@ case "$cmd" in
     ex_status="$(aws codepipeline get-pipeline-execution --pipeline-name "$p" \
       --pipeline-execution-id "$ex" --query pipelineExecution.status --output text)"
     out="$(jq -n --arg ws "$ws" --arg p "$p" --arg ex "$ex" --arg st "$ex_status" \
-      --argjson a "$act" --arg log "$log" '
+      --argjson a "$act" --argjson gate "$(gate_vars "$p" "$ex")" --arg log "$log" '
       ($log | split("\n")) as $lines | {
         workspace: $ws, pipeline: $p, execution_id: $ex, status: $st,
         kind: (if ($p | endswith("_check")) then "check" else "run" end),
         plan_status: ($a.status // null),
-        plan: ($a.output.outputVariables // {}),
+        plan: (($a.output.outputVariables // {}) + $gate),
         changes: [$lines[] | capture("^TERRARUNNER: CHANGE (?<action>\\S+) (?<rest>.*)$")
           | (.rest | capture("^(?<address>.*?)(?: \\((?:moved from (?<moved_from>.*)|(?<import>import))\\))?$"))
             as $r | {action, address: $r.address}

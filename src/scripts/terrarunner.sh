@@ -15,7 +15,8 @@
 #            how the run started); CHECK=true for a check (plan-only) pipeline;
 #            main pipeline: BRANCH and BRANCH_HEAD (the branch's head commit
 #            when the run started), to flag runs of any other commit
-#   verify:  EXPECTED_STATE_VERSION    apply:  EXPECTED_PLAN_SHA256
+#   verify:  EXPECTED_STATE_VERSION
+#   apply:   EXPECTED_PLAN_SHA256, EXPECTED_INPUTS_SHA256
 #   (apply also refuses SSM variables that changed since the plan)
 #
 # Run options: a run started by hand can set the pipeline variables TARGETS
@@ -138,6 +139,37 @@ target_account="$(env -u AWS_CONTAINER_CREDENTIALS_RELATIVE_URI -u AWS_CONTAINER
 log "target account ${target_account}"
 
 export TF_IN_AUTOMATION=1 TF_INPUT=0
+
+# tree_sha256 DIR [EXCLUDED_TOP_DIR]: a digest of every file (path, executable
+# bit, content) and symlink (path, target) under DIR. Apply uses the source
+# and the plan artifact again, from S3, possibly days after the plan: it
+# recomputes these before using either, so what it runs is what was planned.
+tree_sha256() {
+  (
+    cd "$1" || exit 1
+    prune=()
+    if [[ -n "${2:-}" ]]; then prune=(-path "./$2" -prune -o); fi
+    other="$(find . "${prune[@]}" ! -type f ! -type l ! -type d -print -quit)"
+    [[ -z "$other" ]] || { echo "unexpected special file $other" >&2; exit 1; }
+    {
+      find . "${prune[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum -z --
+      printf 'executable\0'
+      find . "${prune[@]}" -type f -perm -u+x -print0 | LC_ALL=C sort -z
+      printf 'links\0'
+      find . "${prune[@]}" -type l -printf '%p\0%l\0' | LC_ALL=C sort -z
+    } | sha256sum | cut -d' ' -f1
+  )
+}
+# inputs_sha256 PLAN_DIR SOURCE_SHA256: one digest for everything apply uses.
+inputs_sha256() {
+  local plan_files
+  plan_files="$(tree_sha256 "$1")" || return 1
+  printf '%s %s\n' "$2" "$plan_files" | sha256sum | cut -d' ' -f1
+}
+# With a full clone (apply before merge), .git differs between clones of the
+# same commit, so it isn't part of the source digest.
+git_dir=""
+if [[ "${APPLY_BEFORE_MERGE:-}" == true ]]; then git_dir=.git; fi
 
 state_version() {
   AWS_PROFILE=terrarunner-state aws s3api head-object --bucket "$STATE_BUCKET" --key "$STATE_KEY" \
@@ -294,9 +326,10 @@ abm_before_plan() {
     die "apply before merge needs the full clone source (no git repository in the build)"
   head="$(git_src rev-parse HEAD)"
   [[ "$head" == "$commit" ]] || die "the build checked out $head, not the run's commit $commit"
-  if [[ -z "${BRANCH_HEAD:-}" ]] || ! has_commit "$BRANCH_HEAD"; then
-    die "could not find the head of ${BRANCH} (${BRANCH_HEAD:-unknown}) in the clone"
-  fi
+  # From the clone, not the BranchHead action: a run started by hand can
+  # override the revision of any source action.
+  BRANCH_HEAD="$(git_src rev-parse --verify --quiet "refs/remotes/origin/${BRANCH}^{commit}")" ||
+    die "could not find ${BRANCH} in the clone"
   lock="$(read_lock)"
   lock_commit=""
   if [[ -n "$lock" ]]; then
@@ -359,6 +392,8 @@ abm_after_plan() {
 
 case "$step" in
   plan)
+    # Before any workspace code runs or anything is written to the source.
+    source_sha="$(tree_sha256 "$src" "$git_dir")" || die "could not hash the source"
     read_run
     check=false
     [[ "${CHECK:-}" == true ]] && check=true
@@ -448,6 +483,7 @@ case "$step" in
       if ((real > 0)); then has=true
       else log "the plan only reads data sources again: nothing to apply"; fi
     fi
+    rm -rf "$out"
     mkdir -p "$out"
     echo '{}' >"$out/lock.json"
     if [[ $abm == true ]]; then abm_after_plan; fi
@@ -460,28 +496,30 @@ case "$step" in
     cp tfplan .terraform.lock.hcl "$out/"
     printf '%s\n' "$vars_sha256" >"$out/variables.sha256"
     jq '{changes: .}' <<<"$changes" >"$out/changes.json"
-    # The buildspec sources this file: quote every value for the shell.
-    {
-      printf 'PLAN_SHA256=%q\n' "$sha"
-      printf 'HAS_CHANGES=%q\n' "$has"
-      printf 'STATE_VERSION=%q\n' "$sv"
-      printf 'SUMMARY=%q\n' "${add} to add, ${change} to change, ${destroy} to destroy"
-      printf 'RUN_OPTIONS=%q\n' "$run_options"
-      printf 'RUN_SOURCE=%q\n' "$run_source"
-      printf 'APPROVE_MANUAL_RUN=%q\n' "$approve_manual"
-      printf 'BUILD_URL=%q\n' "${CODEBUILD_BUILD_URL:-}"
-    } >"$src/exports.env"
-    log "plan: ${add} to add, ${change} to change, ${destroy} to destroy (has_changes=$has)"
-    log "plan sha256 $sha; state version at plan time: $sv"
     summary="${add} to add, ${change} to change, ${destroy} to destroy"
     jq -n --arg summary "$summary" --arg run "$run_options; $run_source" --arg sha "$sha" \
       --arg build "${CODEBUILD_BUILD_URL:-}" --argjson changes "$changes" \
       '{summary: $summary, run: $run, plan_sha256: $sha, build_url: $build, changes: $changes}' >"$out/summary.json"
+    # $out holds exactly the files of the plan artifact (see the buildspec).
+    inputs_sha="$(inputs_sha256 "$out" "$source_sha")" || die "could not hash the plan files"
+    # The buildspec sources this file: quote every value for the shell.
+    {
+      printf 'PLAN_SHA256=%q\n' "$sha"
+      printf 'INPUTS_SHA256=%q\n' "$inputs_sha"
+      printf 'HAS_CHANGES=%q\n' "$has"
+      printf 'STATE_VERSION=%q\n' "$sv"
+      printf 'SUMMARY=%q\n' "$summary"
+      printf 'RUN_OPTIONS=%q\n' "$run_options"
+      printf 'RUN_SOURCE=%q\n' "$run_source"
+      printf 'BUILD_URL=%q\n' "${CODEBUILD_BUILD_URL:-}"
+    } >"$src/exports.env"
+    log "plan: ${add} to add, ${change} to change, ${destroy} to destroy (has_changes=$has)"
+    log "plan sha256 $sha; state version at plan time: $sv"
     # Notify when the run will wait for a person (approval stage, or a manual
     # run in an auto-apply workspace). Auto-applied runs notify once applied.
     if [[ $check == false && $has == true ]] &&
       [[ "${APPROVAL_REQUIRED:-true}" == true || $approve_manual == true ]]; then
-      notify "${WORKSPACE}: approve ${summary}" plan_ready_body "$out/summary.json"
+      notify "${WORKSPACE}: APPROVAL NEEDED, ${summary}" plan_ready_body "$out/summary.json"
     fi
     ;;
 
@@ -501,6 +539,13 @@ case "$step" in
     [[ "$actual" == "$EXPECTED_PLAN_SHA256" ]] ||
       die "plan hash mismatch (approved $EXPECTED_PLAN_SHA256, got $actual)"
     log "plan hash matches the approved plan ($actual)"
+    # The source and the other plan files too, before using any of them.
+    [[ -n "${EXPECTED_INPUTS_SHA256:-}" ]] || die "no hash of the planned source and plan files given; run the pipeline again for a fresh plan"
+    source_sha="$(tree_sha256 "$src" "$git_dir")" || die "could not hash the source"
+    actual_inputs="$(inputs_sha256 "$plan_dir" "$source_sha")" || die "could not hash the plan files"
+    [[ "$actual_inputs" == "$EXPECTED_INPUTS_SHA256" ]] ||
+      die "the source or the plan files changed since the plan (planned $EXPECTED_INPUTS_SHA256, got $actual_inputs); nothing was applied"
+    log "source and plan files are the ones planned ($actual_inputs)"
     # Variable values are inside the saved plan, but providers configured from
     # environment variables (env/) need them again at apply time. They must be
     # the ones the approved plan was made with: a change after approval would
@@ -511,7 +556,7 @@ case "$step" in
     [[ "$vars_sha256" == "$(cat "$plan_dir/variables.sha256")" ]] ||
       die "variables under /terrarunner/${WORKSPACE}/ changed since this plan was made; run the pipeline again for a fresh plan"
     log "variables unchanged since plan"
-    cp "$plan_dir/tfplan" "$plan_dir/.terraform.lock.hcl" "$tfdir/"
+    cp --remove-destination "$plan_dir/tfplan" "$plan_dir/.terraform.lock.hcl" "$tfdir/"
     tf_init -lockfile=readonly
     (cd "$tfdir" && tf apply -input=false -no-color \
       -lock-timeout=10m tfplan)
@@ -526,7 +571,7 @@ case "$step" in
       log "workspace locked to $(lock_text "$lock") until it's merged"
     fi
     if [[ -s "$plan_dir/summary.json" ]]; then
-      notify "${WORKSPACE}: applied $(jq -r .summary "$plan_dir/summary.json")" applied_body "$plan_dir/summary.json"
+      notify "${WORKSPACE}: APPLY SUCCEEDED, $(done_summary "$(jq -r .summary "$plan_dir/summary.json")")" applied_body "$plan_dir/summary.json"
     fi
     ;;
 

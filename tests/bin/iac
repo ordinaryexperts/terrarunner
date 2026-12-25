@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Runs the real terraform or tofu ($REAL_IAC) with local state: drops the S3
+# backend settings. The tests link it as "terraform" and "tofu".
+args=()
+for a in "$@"; do [[ "$a" == -backend-config=* ]] || args+=("$a"); done
+exec "$REAL_IAC" "${args[@]}"

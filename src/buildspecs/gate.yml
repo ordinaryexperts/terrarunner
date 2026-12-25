@@ -1,0 +1,13 @@
+version: 0.2
+env:
+  exported-variables: [MANUAL_RUN, RUN_SOURCE, RUN_OPTIONS]
+phases:
+  install:
+    commands:
+      - aws s3 cp --quiet "s3://${RUNNER_BUCKET}/${RUNNER_KEY}" /tmp/runner.zip
+      - echo "${RUNNER_SHA256}  /tmp/runner.zip" | sha256sum --check --quiet --strict -
+      - unzip -q -o /tmp/runner.zip -d /tmp/terrarunner
+  build:
+    commands:
+      - bash /tmp/terrarunner/gate.sh
+      - set -a; . /tmp/gate.env; set +a

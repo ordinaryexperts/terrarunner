@@ -19,3 +19,15 @@ jobs:
       - run: pip install cfn-lint==1.53.1
       # shellcheck and tflint run in pinned Docker images (see Makefile).
       - run: make lint SHELLCHECK="docker run --rm -v $PWD:/mnt -w /mnt koalaman/shellcheck:v0.10.0"
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { tool: terraform, version: 1.13.4 }
+          - { tool: opentofu, version: 1.10.6 }
+    steps:
+      - uses: actions/checkout@v4
+      # The runner's own installer: checks the vendor's signature and checksums.
+      - run: sudo bash src/scripts/install-iac.sh ${{ matrix.tool }} ${{ matrix.version }}
+      - run: make test-notify test-gate test-${{ matrix.tool }}
