@@ -2,6 +2,15 @@
 
 All notable changes to TerraRunner are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes: they're marked **Breaking**, with what to do.
 
+## [0.1.1] - 2026-12-26
+
+Corrections to the install guide, from following it in an empty AWS account. The templates and scripts are the same as in 0.1.0, so there's no need to upgrade.
+
+### Fixed
+
+- The core stack command now sets `ConnectionProviderType`. Without it, the stack creates a Bitbucket connection, which GitHub and GitLab users can't use. If that happened to you, update the core stack with `ConnectionProviderType=GitHub` (or `GitLab`): it replaces the connection, which you then authorize.
+- The pull-request setup commands (`ci-access.yaml`) now include the required `WorkspacePattern`.
+
 ## [0.1.0] - 2026-12-26
 
 The first release: a plan → approve → apply pipeline for Terraform and OpenTofu, built only from AWS managed services.
@@ -57,4 +66,5 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - Runs planned before the upgrade and applied after it fail with "the saved plan has no variables fingerprint": start them again.
 - The viewer policy can read the source connection and its host (`GetConnection`, `GetHost`), which the CLI needs for `--ref` with a name. It still can't use the connection.
 
+[0.1.1]: https://github.com/ordinaryexperts/terrarunner/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ordinaryexperts/terrarunner/releases/tag/v0.1.0

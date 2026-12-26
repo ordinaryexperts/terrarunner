@@ -117,16 +117,17 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 ### 1. Core stack (tooling account)
 
 ```sh
-git clone --branch v0.1.0 https://github.com/ordinaryexperts/terrarunner.git && cd terrarunner
+git clone --branch v0.1.1 https://github.com/ordinaryexperts/terrarunner.git && cd terrarunner
 make package
 aws cloudformation deploy --stack-name terrarunner-core \
   --template-file build/templates/core.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides StateAdminPrincipalArns=<ARN pattern of your break-glass/admin role> \
+  --parameter-overrides ConnectionProviderType=<Bitbucket, GitHub or GitLab> \
+    StateAdminPrincipalArns=<ARN pattern of your break-glass/admin role> \
     NotificationEmail=<optional address> \
     SlackWorkspaceId=<optional> SlackChannelId=<optional>
 ```
 
-- **The connection.** Without `ConnectionArn`, the stack creates a connection in **Pending** state. To finish it, go to **Developer Tools → Settings → Connections**, open the connection, choose **Update pending connection**, and install or choose the Bitbucket, GitHub or GitLab app.
+- **The connection.** Without `ConnectionArn`, the stack creates a connection to `ConnectionProviderType` (default Bitbucket; also `GitHubEnterpriseServer` and `GitLabSelfManaged`) in **Pending** state. To finish it, go to **Developer Tools → Settings → Connections**, open the connection, choose **Update pending connection**, and install or choose the Bitbucket, GitHub or GitLab app.
 - **More than one provider or organization.** The core stack's connection is the default for every workspace. For repositories elsewhere (another provider, or another GitHub organization or Bitbucket workspace), create another connection in the same region, finish it the same way, and give those workspaces its ARN (`connection` in `workspaces.yaml`, or the workspace stack's `ConnectionArn` parameter). One installation can then run Bitbucket, GitHub and GitLab workspaces side by side.
 - **Notifications.** Email and Slack get the same messages, from TerraRunner's own builds:
   - **`APPROVAL NEEDED`** (from the verify build): the workspace and change counts in the subject, then the changed resources (addresses and actions only), the run, the plan's SHA-256, links to the plan log and the approval, and the `terrarunner approve` command.
@@ -445,11 +446,13 @@ Nothing is applied, and TerraRunner keeps no token for your Git provider: Bitbuc
    aws cloudformation deploy --stack-name terrarunner-ci-<repo> \
      --template-file build/templates/ci-access.yaml --capabilities CAPABILITY_NAMED_IAM \
      --parameter-overrides Provider=Bitbucket BitbucketWorkspace=<workspace> \
-       BitbucketWorkspaceUuid=<uuid> BitbucketRepositoryUuid=<uuid> RoleName=terrarunner-ci-<repo>
+       BitbucketWorkspaceUuid=<uuid> BitbucketRepositoryUuid=<uuid> RoleName=terrarunner-ci-<repo> \
+       WorkspacePattern='<pattern>'
    # GitHub:
    aws cloudformation deploy --stack-name terrarunner-ci-<repo> \
      --template-file build/templates/ci-access.yaml --capabilities CAPABILITY_NAMED_IAM \
-     --parameter-overrides Provider=GitHub GitHubRepository=<owner>/<repo> RoleName=terrarunner-ci-<repo>
+     --parameter-overrides Provider=GitHub GitHubRepository=<owner>/<repo> RoleName=terrarunner-ci-<repo> \
+       WorkspacePattern='<pattern>'
    ```
    - The stack creates the account's OIDC provider for that issuer. If the account already has one (for example for GitHub Actions), add `CreateOidcProvider=false`.
    - `WorkspacePattern` (required) is which workspaces the repository's CI can check, for example `payments-*`. Anyone who can open a pull request can read those workspaces' check logs (not the main pipelines' logs), so use `*` only if this repository holds all of them.
