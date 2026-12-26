@@ -18,6 +18,7 @@ These come from the design. The README's [How it works](README.md#how-it-works) 
 make package   # build/runner.zip and build/templates/*.yaml
 make lint      # cfn-lint, shellcheck, tflint (Docker is used if shellcheck/tflint aren't installed)
 make test      # offline tests; needs terraform and tofu (1.10 or later) installed
+make test-emulator  # pipelines and the CLI on AWS Emulator, in Docker (about 90 seconds)
 make test-aws  # real pipelines and permissions in a sandbox AWS account (about 10 minutes)
 make publish   # upload to your core stack's runner bucket (uses AWS_PROFILE / AWS_REGION)
 ```
@@ -26,7 +27,9 @@ Deploy only the templates in `build/templates/`. The ones in `src/templates/` co
 
 `make test` runs the runner's plan and apply steps with real Terraform and OpenTofu, local state and a stand-in AWS CLI (`tests/`). It covers what apply must refuse. It can't cover IAM, KMS, bucket policies or CodePipeline.
 
-`make test-aws` covers those. In an AWS account with a core stack, it creates a throwaway workspace, runs its real pipelines, and deletes it. The workspace's code tries what must be refused, from inside the plan, check and apply builds (`tests/aws/infra/probe.sh`). The top of `tests/aws_test.sh` lists what it needs. Use a sandbox account: it briefly creates an apply role that may manage IAM, capped by TerraRunner's permissions boundary. Run it when you change a policy, a role or the pipeline, add a probe for each new deny, and say in the pull request what you ran.
+`make test-emulator` runs the real pipeline definitions, approvals and CLI on [AWS Emulator](https://github.com/aws/aws-emulator), without an AWS account. The builds are stand-ins, and it doesn't test permissions.
+
+`make test-aws` covers permissions and the real builds. In an AWS account with a core stack, it creates a throwaway workspace, runs its real pipelines, and deletes it. The workspace's code tries what must be refused, from inside the plan, check and apply builds (`tests/aws/infra/probe.sh`). The top of `tests/aws_test.sh` lists what it needs. Use a sandbox account: it briefly creates an apply role that may manage IAM, capped by TerraRunner's permissions boundary. Run it when you change a policy, a role or the pipeline, add a probe for each new deny, and say in the pull request what you ran.
 
 ### Template rules learned the hard way
 

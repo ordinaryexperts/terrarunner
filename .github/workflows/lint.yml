@@ -32,3 +32,10 @@ jobs:
       # The runner's own installer: checks the vendor's signature and checksums.
       - run: sudo bash src/scripts/install-iac.sh ${{ matrix.tool }} ${{ matrix.version }}
       - run: make test-notify test-gate test-verify test-cli test-${{ matrix.tool }}
+  # The pipelines and the CLI on AWS Emulator, in Docker: no AWS account.
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: make test-emulator

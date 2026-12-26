@@ -27,6 +27,7 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - Target plan roles are denied reading TerraRunner's variables, state, saved plans and logs. `ProtectTerraRunner` also covers CI roles, branch locks and event rules. Update each target-account stack.
 - Notifications say the outcome first: `APPROVAL NEEDED`, `APPLY SUCCEEDED`, `PLAN FAILED`, `APPLY FAILED` or `APPROVAL REJECTED`, and whether anything was applied.
 - `make test`: offline tests of the runner, the gate, verify, the notifications, the CLI and the templates' policies, with Terraform and OpenTofu.
+- `make test-emulator`: a test of the pipelines and the CLI on AWS Emulator, in Docker, also run in CI.
 - `make test-aws`: a test on real AWS. A throwaway workspace runs real pipelines whose code tries what the build roles, bucket policies and permissions boundary must refuse.
 - Push-triggered runs from Bitbucket Cloud, GitHub or GitLab through AWS CodeConnections, filtered to each workspace's directory and any extra paths. Each workspace sets its own repository and branch.
 - Cross-account runs with a read-only plan role and a separate apply role. Credentials fail closed: Terraform/OpenTofu sees only the target role's credentials.

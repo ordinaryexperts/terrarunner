@@ -4,6 +4,7 @@
 #   make lint           cfn-lint, shellcheck, tflint (shellcheck and tflint run in Docker
 #                       unless installed locally)
 #   make test           offline runner tests with Terraform and OpenTofu (both must be installed)
+#   make test-emulator  pipelines and CLI on AWS Emulator, in Docker (about a minute)
 #   make test-aws       real pipelines and permissions in a sandbox AWS account (about 10 minutes)
 #   make publish        upload the runner, templates and CLI (for CI) to the core stack's runner bucket
 #   make urls           print template URLs and console quick-create links
@@ -21,10 +22,10 @@ VERSION ?= $(shell cat VERSION)$(if $(GIT_SHA),+$(GIT_SHA),-dev)$(if $(GIT_DIRTY
 SHELLCHECK ?= $(if $(shell command -v shellcheck),shellcheck,docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.10.0)
 TFLINT ?= $(if $(shell command -v tflint),tflint,docker run --rm -v "$(CURDIR)":/data -w /data ghcr.io/terraform-linters/tflint:v0.55.1)
 SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh src/scripts/notify.sh src/scripts/gate.sh src/scripts/verify.sh bin/terrarunner bin/terrarunner-pr-check
-TESTS := tests/runner_test.sh tests/notify_test.sh tests/gate_test.sh tests/verify_test.sh tests/cli_test.sh tests/aws_test.sh tests/aws/infra/probe.sh tests/bin/aws tests/bin/iac
+TESTS := tests/runner_test.sh tests/notify_test.sh tests/gate_test.sh tests/verify_test.sh tests/cli_test.sh tests/aws_test.sh tests/emulator_test.sh tests/aws/infra/probe.sh tests/bin/aws tests/bin/iac
 CLI := bin/terrarunner bin/terrarunner-pr-check
 
-.PHONY: package lint lint-cfn lint-sh lint-tf test test-templates test-notify test-gate test-verify test-cli test-terraform test-opentofu test-aws publish urls clean version
+.PHONY: package lint lint-cfn lint-sh lint-tf test test-templates test-notify test-gate test-verify test-cli test-terraform test-opentofu test-emulator test-aws publish urls clean version
 
 version:
 	@echo $(VERSION)
@@ -63,6 +64,10 @@ test-notify:
 
 test-terraform test-opentofu: test-%:
 	tests/runner_test.sh $*
+
+# The pipelines and the CLI on AWS Emulator, in Docker. No AWS account needed.
+test-emulator:
+	tests/emulator_test.sh $(ARGS)
 
 # On real AWS, in a sandbox account: see the top of the script.
 test-aws:
