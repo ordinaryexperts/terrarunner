@@ -11,7 +11,8 @@ Phase 1 (foundations) is implemented and tested in a single-account sandbox inst
 - `make package`: writes `build/runner.zip` and `build/templates/*.yaml` (version, runner hash and buildspecs filled in). Deploy only the files in `build/templates/`: the ones in `src/templates/` contain placeholders.
 - `make lint`: cfn-lint on the packaged templates, shellcheck on `src/scripts`, and tflint on `examples/`. shellcheck and tflint run in Docker if they aren't installed.
 - `make publish`: uploads the runner bundle and templates to the core stack's runner bucket. Uses `AWS_PROFILE`/`AWS_REGION`; `CORE_STACK` defaults to `terrarunner-core`; override the version with `VERSION=...`.
-- `make test`: offline tests of the templates' policies, the notifications, the gate, verify, and the runner's plan and apply steps with real Terraform and OpenTofu (`tests/runner_test.sh terraform|opentofu` for one). They don't cover IAM, bucket policies or CodePipeline: test those by deploying to a sandbox AWS account (set `AWS_PROFILE` and `AWS_REGION`) and running real pipelines with both Terraform and OpenTofu.
+- `make test`: offline tests of the templates' policies, the notifications, the gate, verify, and the runner's plan and apply steps with real Terraform and OpenTofu (`tests/runner_test.sh terraform|opentofu` for one). They don't cover IAM, bucket policies or CodePipeline.
+- `make test-aws`: those, on real AWS, in about 10 minutes (set `AWS_PROFILE`, `AWS_REGION` and `TEST_REPOSITORY`; see the top of `tests/aws_test.sh`; `TOOL=opentofu` for OpenTofu). It creates and deletes a throwaway workspace with its own topics. `tests/aws/infra/probe.sh` runs inside its builds and tries what must be refused: add a probe there for every new deny. Run it before a release and after changing a policy, a role or the pipeline. It uses the deployed core stack, so update that first when `core.yaml` changes.
 
 ## Layout
 

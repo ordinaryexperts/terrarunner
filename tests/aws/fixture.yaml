@@ -1,0 +1,52 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: TerraRunner AWS test - topics that only the test reads, and two powerless roles to aim at.
+Resources:
+  Email:
+    Type: AWS::SNS::Topic
+    Properties: { TopicName: terrarunner-aws-test-email }
+  Chat:
+    Type: AWS::SNS::Topic
+    Properties: { TopicName: terrarunner-aws-test-chat }
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties: { QueueName: terrarunner-aws-test, SqsManagedSseEnabled: true }
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref Queue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: sns.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt Queue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: [!Ref Email, !Ref Chat]
+  EmailToQueue:
+    Type: AWS::SNS::Subscription
+    Properties: { TopicArn: !Ref Email, Protocol: sqs, Endpoint: !GetAtt Queue.Arn }
+  ChatToQueue:
+    Type: AWS::SNS::Subscription
+    Properties: { TopicArn: !Ref Chat, Protocol: sqs, Endpoint: !GetAtt Queue.Arn }
+  # Stands in for an administrator listed in ProtectedPrincipalArns. Nobody can
+  # assume either role, and they have no permissions.
+  ProtectedRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: terrarunner-aws-test-protected
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Deny, Principal: { AWS: !Ref AWS::AccountId }, Action: sts:AssumeRole }
+  UnlistedRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: terrarunner-aws-test-unlisted
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Deny, Principal: { AWS: !Ref AWS::AccountId }, Action: sts:AssumeRole }
+Outputs:
+  QueueUrl: { Value: !Ref Queue }

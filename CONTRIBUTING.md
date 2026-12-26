@@ -17,13 +17,16 @@ These come from the design. The README's [How it works](README.md#how-it-works) 
 ```sh
 make package   # build/runner.zip and build/templates/*.yaml
 make lint      # cfn-lint, shellcheck, tflint (Docker is used if shellcheck/tflint aren't installed)
-make test      # offline runner tests; needs terraform and tofu (1.10 or later) installed
+make test      # offline tests; needs terraform and tofu (1.10 or later) installed
+make test-aws  # real pipelines and permissions in a sandbox AWS account (about 10 minutes)
 make publish   # upload to your core stack's runner bucket (uses AWS_PROFILE / AWS_REGION)
 ```
 
 Deploy only the templates in `build/templates/`. The ones in `src/templates/` contain placeholders that `make package` fills in.
 
-`make test` runs the runner's plan and apply steps with real Terraform and OpenTofu, local state and a stand-in AWS CLI (`tests/`). It covers what apply must refuse. It can't cover IAM, KMS, bucket policies or CodePipeline: test those by deploying to a sandbox account and running real pipelines with both tools. Say what you tested in the pull request.
+`make test` runs the runner's plan and apply steps with real Terraform and OpenTofu, local state and a stand-in AWS CLI (`tests/`). It covers what apply must refuse. It can't cover IAM, KMS, bucket policies or CodePipeline.
+
+`make test-aws` covers those. In an AWS account with a core stack, it creates a throwaway workspace, runs its real pipelines, and deletes it. The workspace's code tries what must be refused, from inside the plan, check and apply builds (`tests/aws/infra/probe.sh`). The top of `tests/aws_test.sh` lists what it needs. Use a sandbox account: it briefly creates an apply role that may manage IAM, capped by TerraRunner's permissions boundary. Run it when you change a policy, a role or the pipeline, add a probe for each new deny, and say in the pull request what you ran.
 
 ### Template rules learned the hard way
 
