@@ -107,6 +107,16 @@ Parameters:
       and merged afterwards. A branch must contain the head of Branch, and a
       branch apply locks the workspace to that branch until it's merged.
       Needs ApprovalRequired "true".
+  CheckVariables:
+    Type: String
+    Default: shared
+    AllowedValues: [shared, separate]
+    Description: >-
+      Which SSM variables check runs get. "shared": the workspace's own, like
+      real runs. "separate": only those under
+      /terrarunner/<workspace>/check/vars/ and check/env/. Check runs may run
+      unmerged code: use "separate" when the workspace's variables hold
+      credentials that can change things.
   RemoteStateReadWorkspaces:
     Type: CommaDelimitedList
     Default: ""
@@ -129,6 +139,7 @@ Rules:
         AssertDescription: ApplyBeforeMerge "true" needs ApprovalRequired "true".
 
 Conditions:
+  SeparateCheckVariables: !Equals [!Ref CheckVariables, separate]
   SameAccount: !Equals [!Ref TargetAccountId, ""]
   UseCoreConnection: !Equals [!Ref ConnectionArn, ""]
   NeedsApproval: !Equals [!Ref ApprovalRequired, "true"]
@@ -208,13 +219,6 @@ Resources:
                 Effect: Allow
                 Action: codepipeline:GetPipelineExecution
                 Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}"
-              - Sid: Notify
-                # Email and Slack: plan ready for approval, applied.
-                Effect: Allow
-                Action: sns:Publish
-                Resource:
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
               # Apply before merge: the plan reads the branch lock, and removes
               # it once the branch is merged; the builds clone the repository.
               - !If
@@ -233,6 +237,7 @@ Resources:
                   Condition:
                     StringEquals:
                       codeconnections:FullRepositoryId: !Ref RepositoryId
+                      codeconnections:ProviderPermissionsRequired: read_only
                 - !Ref AWS::NoValue
               - !If
                 - IsApplyBeforeMerge
@@ -243,12 +248,13 @@ Resources:
                   Condition:
                     StringEquals:
                       codestar-connections:FullRepositoryId: !Ref RepositoryId
+                      codestar-connections:ProviderPermissionsRequired: read_only
                 - !Ref AWS::NoValue
               - Sid: AssumeWorkspaceRoles
                 Effect: Allow
                 Action: sts:AssumeRole
                 Resource:
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/state/terrarunner-${WorkspaceName}-state"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/state/terrarunner-${WorkspaceName}_plan-state"
                   - !Sub
                     - "arn:${AWS::Partition}:iam::${Account}:role/terrarunner-target/${PlanRoleName}"
                     - Account: !If [SameAccount, !Ref AWS::AccountId, !Ref TargetAccountId]
@@ -314,7 +320,7 @@ Resources:
                     - "arn:${AWS::Partition}:iam::${Account}:role/terrarunner-target/${ApplyRoleName}"
                     - Account: !If [SameAccount, !Ref AWS::AccountId, !Ref TargetAccountId]
               - Sid: Notify
-                # Email and Slack: plan ready for approval, applied.
+                # Email and Slack: applied.
                 Effect: Allow
                 Action: sns:Publish
                 Resource:
@@ -337,6 +343,7 @@ Resources:
                   Condition:
                     StringEquals:
                       codeconnections:FullRepositoryId: !Ref RepositoryId
+                      codeconnections:ProviderPermissionsRequired: read_only
                 - !Ref AWS::NoValue
               - !If
                 - IsApplyBeforeMerge
@@ -347,6 +354,7 @@ Resources:
                   Condition:
                     StringEquals:
                       codestar-connections:FullRepositoryId: !Ref RepositoryId
+                      codestar-connections:ProviderPermissionsRequired: read_only
                 - !Ref AWS::NoValue
 
   # Only this workspace's state key (plus read-only access to the state of
@@ -361,7 +369,7 @@ Resources:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
-            Principal: { AWS: [!GetAtt PlanBuildRole.Arn, !GetAtt ApplyBuildRole.Arn] }
+            Principal: { AWS: !GetAtt ApplyBuildRole.Arn }
             Action: sts:AssumeRole
       Policies:
         - PolicyName: state
@@ -385,6 +393,59 @@ Resources:
                   - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" }
               # The state bucket policy already confines this to the account's
               # own state bucket, so the bucket name can be a pattern here.
+              - Sid: ReadOtherWorkspacesState
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Split
+                  - ","
+                  - !Sub
+                    - "arn:${AWS::Partition}:s3:::terrarunner-state-*/${Names}/terraform.tfstate"
+                    - Names: !Join ["/terraform.tfstate,arn:aws:s3:::terrarunner-state-*/", !Ref RemoteStateReadWorkspaces]
+              - Sid: DataKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey*, kms:DescribeKey]
+                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-DataKeyArn" }
+
+  # Plans run workspace code, sometimes from an unmerged commit: they can read
+  # the state and take its lock, but not write it.
+  PlanStateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "terrarunner-${WorkspaceName}_plan-state"
+      Path: /terrarunner/state/
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !GetAtt PlanBuildRole.Arn }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: state-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" }
+                Condition:
+                  StringLike:
+                    s3:prefix: [!Sub "${WorkspaceName}/*"]
+              - Sid: ReadOwnState
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/${WorkspaceName}/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" }
+              - Sid: Lock
+                Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/${WorkspaceName}/terraform.tfstate.tflock"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" }
               - Sid: ReadOtherWorkspacesState
                 Effect: Allow
                 Action: s3:GetObject
@@ -425,7 +486,7 @@ Resources:
               - Sid: Logs
                 Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}_check/*"
               # CodePipeline's keys are <pipeline, cut to 20 characters>/<artifact,
               # cut to 10>/<random>: they can't separate workspaces, but they
               # separate sources from plans. Workspace code runs with this
@@ -449,9 +510,12 @@ Resources:
               - Sid: Variables
                 Effect: Allow
                 Action: ssm:GetParametersByPath
-                Resource:
-                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner/${WorkspaceName}"
-                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner/${WorkspaceName}/*"
+                Resource: !If
+                  - SeparateCheckVariables
+                  - - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner/${WorkspaceName}/check"
+                    - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner/${WorkspaceName}/check/*"
+                  - - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner/${WorkspaceName}"
+                    - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner/${WorkspaceName}/*"
               - Sid: SecureStringVariables
                 Effect: Allow
                 Action: kms:Decrypt
@@ -538,7 +602,7 @@ Resources:
           - { Name: WS_DIR, Value: !Ref Directory }
           - { Name: STATE_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" } }
           - { Name: STATE_KEY, Value: !Sub "${WorkspaceName}/terraform.tfstate" }
-          - { Name: STATE_ROLE_ARN, Value: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/state/terrarunner-${WorkspaceName}-state" }
+          - { Name: STATE_ROLE_ARN, Value: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/state/terrarunner-${WorkspaceName}_plan-state" }
           - Name: TARGET_ROLE_ARN
             Value: !Sub
               - "arn:${AWS::Partition}:iam::${Account}:role/terrarunner-target/${PlanRoleName}"
@@ -549,9 +613,6 @@ Resources:
           - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
           - { Name: BRANCH, Value: !Ref Branch }
           - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
-          - { Name: APPROVAL_REQUIRED, Value: !Ref ApprovalRequired }
-          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
-          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -562,12 +623,79 @@ Resources:
         BuildSpec: |
           @@BUILDSPEC:plan@@
 
+  # Before an approval or an apply: checks the state and the plan's results,
+  # and sends the approval message. Never runs anything from the repository
+  # (see verify.sh).
+  VerifyBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "terrarunner-${WorkspaceName}-verify"
+      Path: /terrarunner/verify/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: verify
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}_gate/*"
+              - Sid: ReadPlan
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/*/PlanOutput/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-ArtifactBucket" }
+              - Sid: Runner
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/runner/*"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" }
+              - Sid: DataKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:DescribeKey]
+                Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-DataKeyArn" }
+              # Without this, a missing state looks like a denied one.
+              - Sid: ListState
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" }
+              - Sid: StateVersion
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/${WorkspaceName}/terraform.tfstate"
+                  - Bucket: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" }
+              - Sid: ReadRun
+                Effect: Allow
+                Action: codepipeline:ListActionExecutions
+                Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}"
+              - Sid: Notify
+                # Email and Slack: plan ready for approval.
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
+                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
+
   VerifyProject:
     Type: AWS::CodeBuild::Project
     Properties:
       Name: !Sub "terrarunner-${WorkspaceName}-verify"
       Description: !Sub "TerraRunner ${WorkspaceName}: check state is unchanged since the plan"
-      ServiceRole: !GetAtt PlanBuildRole.Arn
+      ServiceRole: !GetAtt VerifyBuildRole.Arn
       EncryptionKey: { "Fn::ImportValue": !Sub "${CoreStackName}-DataKeyArn" }
       TimeoutInMinutes: 10
       Artifacts: { Type: CODEPIPELINE }
@@ -578,22 +706,21 @@ Resources:
         EnvironmentVariables:
           - { Name: WORKSPACE, Value: !Ref WorkspaceName }
           - { Name: TOOL, Value: !Ref Tool }
-          - { Name: WS_DIR, Value: !Ref Directory }
+          - { Name: IAC_VERSION, Value: !Ref IacVersion }
           - { Name: STATE_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-StateBucket" } }
           - { Name: STATE_KEY, Value: !Sub "${WorkspaceName}/terraform.tfstate" }
-          - { Name: STATE_ROLE_ARN, Value: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/terrarunner/state/terrarunner-${WorkspaceName}-state" }
-          - Name: TARGET_ROLE_ARN
-            Value: !Sub
-              - "arn:${AWS::Partition}:iam::${Account}:role/terrarunner-target/${PlanRoleName}"
-              - Account: !If [SameAccount, !Ref AWS::AccountId, !Ref TargetAccountId]
+          - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
+          - { Name: ASK, Value: !Ref ApprovalRequired }
           - { Name: RUNNER_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" } }
           - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
+          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
+          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
           GroupName: { "Fn::ImportValue": !Sub "${CoreStackName}-LogGroup" }
-          StreamName: !Ref WorkspaceName
+          StreamName: !Sub "${WorkspaceName}_gate"
       Source:
         Type: CODEPIPELINE
         BuildSpec: |
@@ -671,11 +798,12 @@ Resources:
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
           - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}_check" }
           - { Name: CHECK, Value: "true" }
+          - { Name: CHECK_VARIABLES, Value: !Ref CheckVariables }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
           GroupName: { "Fn::ImportValue": !Sub "${CoreStackName}-LogGroup" }
-          StreamName: !Ref WorkspaceName
+          StreamName: !Sub "${WorkspaceName}_check"
       Source:
         Type: CODEPIPELINE
         BuildSpec: |
@@ -706,7 +834,7 @@ Resources:
               - Sid: Logs
                 Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}_gate/*"
               - Sid: ReadBranchHead
                 Effect: Allow
                 Action: [s3:GetObject, s3:GetObjectVersion]
@@ -734,6 +862,7 @@ Resources:
                 Condition:
                   StringEquals:
                     codeconnections:FullRepositoryId: !Ref RepositoryId
+                    codeconnections:ProviderPermissionsRequired: read_only
               - Sid: CloneLegacy
                 Effect: Allow
                 Action: codestar-connections:UseConnection
@@ -741,6 +870,7 @@ Resources:
                 Condition:
                   StringEquals:
                     codestar-connections:FullRepositoryId: !Ref RepositoryId
+                    codestar-connections:ProviderPermissionsRequired: read_only
 
   GateProject:
     Type: AWS::CodeBuild::Project
@@ -766,7 +896,7 @@ Resources:
         CloudWatchLogs:
           Status: ENABLED
           GroupName: { "Fn::ImportValue": !Sub "${CoreStackName}-LogGroup" }
-          StreamName: !Ref WorkspaceName
+          StreamName: !Sub "${WorkspaceName}_gate"
       Source:
         Type: CODEPIPELINE
         BuildSpec: |
@@ -818,7 +948,7 @@ Resources:
   # that run needs must exist first.
   Pipeline:
     Type: AWS::CodePipeline::Pipeline
-    DependsOn: StateRole
+    DependsOn: [StateRole, PlanStateRole]
     Properties:
       Name: !Sub "terrarunner-${WorkspaceName}"
       PipelineType: V2
@@ -926,12 +1056,21 @@ Resources:
                         Value: "true"
                         Operator: EQ
             Actions:
+              - Name: Verify
+                Namespace: ManualRunVerify
+                RunOrder: 1
+                ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+                InputArtifacts: [{ Name: PlanOutput }]
+                Configuration:
+                  ProjectName: !Ref VerifyProject
+                  EnvironmentVariables: '[{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"},{"name":"ASK","value":"true","type":"PLAINTEXT"}]'
               - Name: Approval
+                RunOrder: 2
                 ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: "1" }
                 TimeoutInMinutes: !Ref ApprovalTimeoutMinutes
                 Configuration:
-                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}) auto-applies only push-triggered full runs; this run needs approval. Run: #{Gate.RUN_OPTIONS}; #{Gate.RUN_SOURCE}. #{Plan.SUMMARY}. Plan sha256 #{Plan.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
-                  ExternalEntityLink: "#{Plan.BUILD_URL}"
+                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}) auto-applies only push-triggered full runs; this run needs approval. Run: #{Gate.RUN_OPTIONS}; #{Gate.RUN_SOURCE}. #{ManualRunVerify.SUMMARY}. Plan sha256 #{ManualRunVerify.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
+                  ExternalEntityLink: "#{ManualRunVerify.BUILD_URL}"
         - Name: Apply
           # Plans with no changes skip this stage: nobody is asked to approve.
           BeforeEntry:
@@ -946,12 +1085,13 @@ Resources:
                       Operator: EQ
           Actions:
             - Name: Verify
+              Namespace: Verify
               RunOrder: 1
               ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
-              InputArtifacts: [{ Name: SourceOutput }]
+              InputArtifacts: [{ Name: PlanOutput }]
               Configuration:
                 ProjectName: !Ref VerifyProject
-                EnvironmentVariables: '[{"name":"EXPECTED_STATE_VERSION","value":"#{Plan.STATE_VERSION}","type":"PLAINTEXT"}]'
+                EnvironmentVariables: '[{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
             - !If
               - NeedsApproval
               - Name: Approval
@@ -959,8 +1099,8 @@ Resources:
                 ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: "1" }
                 TimeoutInMinutes: !Ref ApprovalTimeoutMinutes
                 Configuration:
-                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}): #{Plan.SUMMARY}. Run: #{Gate.RUN_OPTIONS}; #{Gate.RUN_SOURCE}. Plan sha256 #{Plan.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
-                  ExternalEntityLink: "#{Plan.BUILD_URL}"
+                  CustomData: !Sub "${WorkspaceName} (${Tool} ${IacVersion}): #{Verify.SUMMARY}. Run: #{Gate.RUN_OPTIONS}; #{Gate.RUN_SOURCE}. Plan sha256 #{Verify.PLAN_SHA256}. The full plan is in the linked build log; approving applies exactly this plan."
+                  ExternalEntityLink: "#{Verify.BUILD_URL}"
               - !Ref AWS::NoValue
             - Name: Apply
               RunOrder: 3
@@ -969,7 +1109,7 @@ Resources:
               Configuration:
                 ProjectName: !Ref ApplyProject
                 PrimarySource: SourceOutput
-                EnvironmentVariables: '[{"name":"EXPECTED_PLAN_SHA256","value":"#{Plan.PLAN_SHA256}","type":"PLAINTEXT"},{"name":"EXPECTED_INPUTS_SHA256","value":"#{Plan.INPUTS_SHA256}","type":"PLAINTEXT"},{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
+                EnvironmentVariables: '[{"name":"EXPECTED_PLAN_SHA256","value":"#{Verify.PLAN_SHA256}","type":"PLAINTEXT"},{"name":"EXPECTED_INPUTS_SHA256","value":"#{Verify.INPUTS_SHA256}","type":"PLAINTEXT"},{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"}]'
       Tags:
         - Key: "terrarunner:workspace"
           Value: !Ref WorkspaceName
@@ -1027,7 +1167,7 @@ Resources:
           Value: check
 
   # Notifications, the same message to email (the core's email topic) and
-  # Slack (its chat topic): the plan build when a plan waits for approval,
+  # Slack (its chat topic): the verify build when a plan waits for approval,
   # the apply build once applied, and the notify build below when a run of
   # the main pipeline fails. Runs with no changes send nothing.
   NotifyBuildRole:
@@ -1197,7 +1337,10 @@ Resources:
           - Sid: Logs
             Effect: Allow
             Action: logs:GetLogEvents
-            Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}/*"
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}_check/*"
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspaceName}_gate/*"
           - Sid: BranchLock
             # Apply-before-merge workspaces: which branch the workspace is locked to.
             Effect: Allow

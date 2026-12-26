@@ -19,11 +19,11 @@ VERSION ?= $(shell cat VERSION)$(if $(GIT_SHA),+$(GIT_SHA),-dev)$(if $(GIT_DIRTY
 
 SHELLCHECK ?= $(if $(shell command -v shellcheck),shellcheck,docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.10.0)
 TFLINT ?= $(if $(shell command -v tflint),tflint,docker run --rm -v "$(CURDIR)":/data -w /data ghcr.io/terraform-linters/tflint:v0.55.1)
-SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh src/scripts/notify.sh src/scripts/gate.sh bin/terrarunner bin/terrarunner-pr-check
-TESTS := tests/runner_test.sh tests/notify_test.sh tests/gate_test.sh tests/bin/aws tests/bin/iac
+SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh src/scripts/notify.sh src/scripts/gate.sh src/scripts/verify.sh bin/terrarunner bin/terrarunner-pr-check
+TESTS := tests/runner_test.sh tests/notify_test.sh tests/gate_test.sh tests/verify_test.sh tests/cli_test.sh tests/bin/aws tests/bin/iac
 CLI := bin/terrarunner bin/terrarunner-pr-check
 
-.PHONY: package lint lint-cfn lint-sh lint-tf test test-notify test-gate test-terraform test-opentofu publish urls clean version
+.PHONY: package lint lint-cfn lint-sh lint-tf test test-templates test-notify test-gate test-verify test-cli test-terraform test-opentofu publish urls clean version
 
 version:
 	@echo $(VERSION)
@@ -43,7 +43,16 @@ lint-tf:
 	@for d in examples/*/; do echo "tflint $$d"; $(TFLINT) --chdir="$$d"; done
 
 # No AWS account needed: real Terraform/OpenTofu, local state, a stand-in AWS CLI.
-test: test-notify test-gate test-terraform test-opentofu
+test: test-templates test-notify test-gate test-verify test-cli test-terraform test-opentofu
+
+test-templates:
+	tests/templates_test.py
+
+test-cli:
+	tests/cli_test.sh
+
+test-verify:
+	tests/verify_test.sh
 
 test-gate:
 	tests/gate_test.sh

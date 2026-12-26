@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TerraRunner runner: one step (plan | verify | apply) of one workspace's
+# TerraRunner runner: one step (plan | apply) of one workspace's
 # pipeline, inside CodeBuild. Works unchanged with Terraform and OpenTofu.
 #
 # Environment (set by the workspace's CodeBuild projects and pipeline):
@@ -15,7 +15,6 @@
 #            how the run started); CHECK=true for a check (plan-only) pipeline;
 #            main pipeline: BRANCH and BRANCH_HEAD (the branch's head commit
 #            when the run started), to flag runs of any other commit
-#   verify:  EXPECTED_STATE_VERSION
 #   apply:   EXPECTED_PLAN_SHA256, EXPECTED_INPUTS_SHA256
 #   (apply also refuses SSM variables that changed since the plan)
 #
@@ -25,10 +24,8 @@
 # approval message says so. Apply always runs the saved plan, so targeting
 # can only ever narrow what was approved.
 #
-# Auto-apply: the plan exports APPROVE_MANUAL_RUN=true when the plan has
-# changes and the run was not a plain push-triggered run (it was started by
-# hand, by creating the pipeline, or with run options). Auto-apply
-# workspaces then wait for a person; see the ManualRunApproval stage.
+# Whether a run waits for a person is decided by gate.sh, and the approval
+# message is sent by verify.sh: neither runs code from the repository.
 #
 # Check runs (CHECK=true) plan any pushed commit without locking state; the
 # check pipeline has no apply stage and its state role is read-only.
@@ -54,7 +51,7 @@
 set -euo pipefail
 set +x # never trace: variables may hold secrets
 
-step="${1:?usage: terrarunner.sh plan|verify|apply}"
+step="${1:?usage: terrarunner.sh plan|apply}"
 : "${WORKSPACE:?}" "${TOOL:?}" "${WS_DIR:?}" "${STATE_BUCKET:?}" "${STATE_KEY:?}" \
   "${STATE_ROLE_ARN:?}" "${TARGET_ROLE_ARN:?}" "${AWS_REGION:?}"
 
@@ -187,8 +184,12 @@ state_version() {
 vars_sha256=""
 load_variables() {
   local prefix="/terrarunner/${WORKSPACE}/" name value kind short count=0 sums=()
+  # A check may get its own variables instead of the workspace's (its role
+  # can't read the others then).
+  [[ "${CHECK:-}" == true && "${CHECK_VARIABLES:-}" == separate ]] && prefix+="check/"
   while IFS= read -r -d '' name && IFS= read -r -d '' value; do
     kind="${name#"$prefix"}"; kind="${kind%%/*}"
+    [[ "$kind" != check ]] || continue
     short="${name##*/}"
     if [[ ! "$short" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
       log "skipping SSM parameter $name: not a valid variable name"
@@ -439,6 +440,8 @@ case "$step" in
     fi
     sv="$(state_version)" # recorded before planning; Verify compares against it
     load_variables
+    [[ -f "$tfdir/.terraform.lock.hcl" ]] ||
+      log "WARNING: no .terraform.lock.hcl in ${WS_DIR}: this plan uses the newest provider versions allowed. Commit the file that init writes, so provider versions and checksums are reviewed"
     tf_init
     cd "$tfdir"
     set +e
@@ -487,12 +490,6 @@ case "$step" in
     mkdir -p "$out"
     echo '{}' >"$out/lock.json"
     if [[ $abm == true ]]; then abm_after_plan; fi
-    # Auto-apply applies only plain push-triggered runs; anything else waits
-    # for a person (ManualRunApproval stage).
-    approve_manual=false
-    if [[ $has == true && $check == false ]]; then
-      if ((${#run_opts[@]} > 0)) || [[ $started != push ]]; then approve_manual=true; fi
-    fi
     cp tfplan .terraform.lock.hcl "$out/"
     printf '%s\n' "$vars_sha256" >"$out/variables.sha256"
     jq '{changes: .}' <<<"$changes" >"$out/changes.json"
@@ -511,24 +508,11 @@ case "$step" in
       printf 'SUMMARY=%q\n' "$summary"
       printf 'RUN_OPTIONS=%q\n' "$run_options"
       printf 'RUN_SOURCE=%q\n' "$run_source"
+      printf 'SUMMARY_SHA256=%q\n' "$(sha256sum "$out/summary.json" | cut -d' ' -f1)"
       printf 'BUILD_URL=%q\n' "${CODEBUILD_BUILD_URL:-}"
     } >"$src/exports.env"
     log "plan: ${add} to add, ${change} to change, ${destroy} to destroy (has_changes=$has)"
     log "plan sha256 $sha; state version at plan time: $sv"
-    # Notify when the run will wait for a person (approval stage, or a manual
-    # run in an auto-apply workspace). Auto-applied runs notify once applied.
-    if [[ $check == false && $has == true ]] &&
-      [[ "${APPROVAL_REQUIRED:-true}" == true || $approve_manual == true ]]; then
-      notify "${WORKSPACE}: APPROVAL NEEDED, ${summary}" plan_ready_body "$out/summary.json"
-    fi
-    ;;
-
-  verify)
-    current="$(state_version)"
-    log "state version at plan time ${EXPECTED_STATE_VERSION:-unset}, now $current"
-    [[ "$current" == "${EXPECTED_STATE_VERSION:-}" ]] ||
-      die "state changed since this plan was made; run the pipeline again for a fresh plan"
-    log "state unchanged since plan"
     ;;
 
   apply)

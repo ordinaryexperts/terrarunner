@@ -25,7 +25,7 @@ export WORKSPACE=app TOOL="$tool" WS_DIR=infra IAC_VERSION=1.10.0 STATE_BUCKET=b
   AWS_REGION=us-west-2 STATE_ROLE_ARN=arn:aws:iam::111122223333:role/s \
   TARGET_ROLE_ARN=arn:aws:iam::111122223333:role/t AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/none \
   PIPELINE_NAME=terrarunner-app PIPELINE_EXECUTION_ID=e1 BRANCH=main \
-  BRANCH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa APPROVAL_REQUIRED=true
+  BRANCH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export TEST_EXECUTION="$tmp/execution.json" TEST_PARAMETERS="$tmp/parameters.json"
 echo '{"Parameters":[]}' >"$TEST_PARAMETERS"
 
@@ -80,8 +80,20 @@ cp -a "$tmp/plan/.terrarunner-out" "$tmp/planned"
 
 execution StartPipelineExecution bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 source_tree "$tmp/manual"
-out="$(APPROVAL_REQUIRED=false plan "$tmp/manual")"
+out="$(plan "$tmp/manual")"
 check "a run of another commit is flagged" "NOT THE HEAD OF main" "" "$out"
+
+jq -n '{Parameters: [{Name: "/terrarunner/app/vars/a", Value: "1"}, {Name: "/terrarunner/app/check/vars/b", Value: "2"}]}' >"$TEST_PARAMETERS"
+source_tree "$tmp/vars"
+check "a run ignores the check variables" "loaded 1 variable(s) from SSM /terrarunner/app/" "" "$(plan "$tmp/vars")"
+jq -n '{Parameters: [{Name: "/terrarunner/app/check/vars/b", Value: "2"}]}' >"$TEST_PARAMETERS"
+source_tree "$tmp/vars"
+check "a check can have its own variables" "loaded 1 variable(s) from SSM /terrarunner/app/check/" "" \
+  "$(CHECK=true CHECK_VARIABLES=separate plan "$tmp/vars")"
+echo '{"Parameters":[]}' >"$TEST_PARAMETERS"
+source_tree "$tmp/vars"
+rm "$tmp/vars/infra/.terraform.lock.hcl"
+check "a missing provider lock file is reported" "WARNING: no .terraform.lock.hcl" "" "$(plan "$tmp/vars")"
 
 # --- apply: only what was planned ------------------------------------------
 apply() { # COMMANDS: run in the workspace directory, with $PLAN set, before apply

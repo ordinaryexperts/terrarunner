@@ -10,7 +10,7 @@ Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Repository }
-        Parameters: [Provider, GitHubRepository, BitbucketWorkspace, BitbucketWorkspaceUuid, BitbucketRepositoryUuid]
+        Parameters: [Provider, GitHubRepository, GitHubOwnerId, GitHubRepositoryId, BitbucketWorkspace, BitbucketWorkspaceUuid, BitbucketRepositoryUuid]
       - Label: { default: Access }
         Parameters: [WorkspacePattern, RoleName, CreateOidcProvider, CoreStackName]
 
@@ -23,6 +23,20 @@ Parameters:
     Default: ""
     AllowedPattern: "^$|^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
     Description: GitHub only. The repository, as owner/repo.
+  GitHubOwnerId:
+    Type: String
+    Default: "*"
+    AllowedPattern: "^([*]|[0-9]+)$"
+    Description: >-
+      GitHub only, recommended for repositories whose OIDC subject contains
+      IDs (repo:owner@<id>/repo@<id>). The owner's numeric ID (gh api
+      repos/OWNER/REPO --jq .owner.id). With both IDs set, a later owner of
+      the same name can't use the role.
+  GitHubRepositoryId:
+    Type: String
+    Default: "*"
+    AllowedPattern: "^([*]|[0-9]+)$"
+    Description: GitHub only. The repository's numeric ID (gh api repos/OWNER/REPO --jq .id).
   BitbucketWorkspace:
     Type: String
     Default: ""
@@ -44,11 +58,12 @@ Parameters:
       settings > Pipelines > OpenID Connect).
   WorkspacePattern:
     Type: String
-    Default: "*"
     AllowedPattern: "^[a-z0-9*-]{1,30}$"
     Description: >-
       Workspaces this repository's CI may check: a name, or a pattern with *
-      such as payments-*. The default allows every workspace.
+      such as payments-*. Anyone who can open a pull request can then read
+      those workspaces' check logs. "*" allows every workspace: use it only if
+      this repository holds all of them.
   RoleName:
     Type: String
     Default: terrarunner-ci
@@ -66,6 +81,7 @@ Parameters:
     Default: terrarunner-core
 
 Conditions:
+  GitHubIds: !And [!Not [!Equals [!Ref GitHubOwnerId, "*"]], !Not [!Equals [!Ref GitHubRepositoryId, "*"]]]
   GitHub: !Equals [!Ref Provider, GitHub]
   CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
 
@@ -119,11 +135,16 @@ Resources:
               "Condition": {
                 "StringEquals": {"${Issuer}:aud": "sts.amazonaws.com"},
                 "StringLike": {"${Issuer}:sub": [
-                  "repo:${GitHubRepository}:pull_request",
-                  "repo:${Owner}@*/${Repo}@*:pull_request"]}}}]}
+                  "${NameOnlySubject}",
+                  "repo:${Owner}@${GitHubOwnerId}/${Repo}@${GitHubRepositoryId}:pull_request"]}}}]}
           - Issuer: token.actions.githubusercontent.com
             Owner: !Select [0, !Split ["/", !Ref GitHubRepository]]
             Repo: !Select [1, !Split ["/", !Ref GitHubRepository]]
+            # The older subject has no IDs: not accepted once IDs are set.
+            NameOnlySubject: !If
+              - GitHubIds
+              - !Sub "repo:${GitHubRepository}:pull_request:not-accepted"
+              - !Sub "repo:${GitHubRepository}:pull_request"
         - !Sub
           - |
             {"Version": "2012-10-17", "Statement": [{
@@ -143,14 +164,16 @@ Resources:
                 Effect: Allow
                 Action: codepipeline:ListPipelines
                 Resource: "*"
-              - Sid: ReadPipelines
-                # Main pipelines too: their file filters say which workspaces
-                # a change affects.
+              - Sid: ReadDefinitions
+                # Main pipelines: only their file filters, which say which
+                # workspaces a change affects. Nothing about their runs.
+                Effect: Allow
+                Action: codepipeline:GetPipeline
+                Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}"
+              - Sid: ReadChecks
                 Effect: Allow
                 Action: [codepipeline:GetPipeline, codepipeline:GetPipelineState, codepipeline:GetPipelineExecution, codepipeline:ListActionExecutions, codepipeline:ListPipelineExecutions]
                 Resource:
-                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}"
-                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}/*"
                   - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}_check"
                   - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspacePattern}_check/*"
               - Sid: Checks
@@ -164,7 +187,7 @@ Resources:
               - Sid: Logs
                 Effect: Allow
                 Action: logs:GetLogEvents
-                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspacePattern}/*"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${WorkspacePattern}_check/*"
               - Sid: LogsKey
                 Effect: Allow
                 Action: kms:Decrypt

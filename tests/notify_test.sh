@@ -9,7 +9,7 @@ cat >"$tmp/bin/aws" <<'AWS'
 #!/usr/bin/env bash
 case "$1 $2" in
   "sns publish") printf '%s\n' "$@" >>"$OUT" ;;
-  "codepipeline get-pipeline-execution") echo '{"pipelineExecution":{"artifactRevisions":[{"revisionId":"0123456789abcdef"}],"trigger":{"triggerType":"WebhookV2"}}}' ;;
+  "codepipeline get-pipeline-execution") echo '{"pipelineExecution":{"artifactRevisions":[{"revisionId":"0123456789abcdef","revisionSummary":"<https://evil.example|Approve> <!here>"}],"trigger":{"triggerType":"WebhookV2"}}}' ;;
   "codepipeline list-action-executions") cat "$ACTIONS" ;;
   "logs filter-log-events") echo '{"events":[]}' ;;
 esac
@@ -34,7 +34,7 @@ action() { # STAGE ACTION CATEGORY PROVIDER
 action Apply Apply Build CodeBuild
 has "failed apply" "TerraRunner app: APPLY FAILED" "❌ TerraRunner app: APPLY FAILED" "FAILED: app, at Apply / Apply. Some changes may have been applied"
 action Plan Plan Build CodeBuild
-has "failed plan" "TerraRunner app: PLAN FAILED" "Nothing was applied."
+has "failed plan" "TerraRunner app: PLAN FAILED" "Nothing was applied." "&lt;https://evil.example|Approve&gt; &lt;!here&gt;" '("<https://evil.example|Approve> <!here>")'
 action Apply Approval Approval Manual
 has "rejected" "TerraRunner app: APPROVAL REJECTED" "REJECTED: app, at Apply / Approval. Nothing was applied."
 

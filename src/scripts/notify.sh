@@ -5,7 +5,8 @@
 #   CHAT_TOPIC_ARN    the core's chat topic: Amazon Q Developer in chat
 #                     applications custom notifications, in Slack markdown
 #
-# terrarunner.sh sources this file for its plan-ready and applied messages.
+# verify.sh sources this file for its plan-ready message and terrarunner.sh
+# for its applied message.
 # Run directly, "notify.sh failed" is the workspace's notify build, which the
 # workspace's EventBridge rule starts when a run of its main pipeline fails
 # (PIPELINE_NAME, PIPELINE_EXECUTION_ID, WORKSPACE, LOG_GROUP). It says where
@@ -43,6 +44,12 @@ notify() {
   fi
   return 0
 }
+# esc FMT TEXT: TEXT from a commit, plan or person, with Slack's control
+# characters escaped, so it can't add links or mentions to a message.
+esc() {
+  # sed: Bash 5.2 and older versions disagree on "&" in ${t//x/&y}.
+  if [[ $1 == slack ]]; then sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' <<<"$2"; else printf '%s' "$2"; fi
+}
 # code FMT TEXT: TEXT as code in Slack, as is in email.
 code() { if [[ $1 == slack ]]; then printf '\x60%s\x60' "$2"; else printf '%s' "$2"; fi; }
 # link FMT LABEL URL: a Slack link, or the label and the URL on its own line.
@@ -57,12 +64,14 @@ notify_details() {
   first="Plan: $(jq -r .summary "$2")"
   [[ "${3:-}" != applied ]] || first="Applied: $(done_summary "$(jq -r .summary "$2")")"
   jq -r --arg fmt "$1" --arg first "$first" '
-    def code: if $fmt == "slack" then "`\(.)`" else . end;
+    def esc: if $fmt == "slack" then gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;") else . end;
+    def line: gsub("[[:cntrl:]]+"; " ");
+    def code: line[:300] | if $fmt == "slack" then "`\(gsub("`"; "") | esc)`" else . end;
     # Data sources read again at apply time change nothing: leave them out.
     [ .changes[] | select(.actions != ["read"]) ] as $c
     | ($c | length) as $n
-    | $first,
-      "Run: \(.run)",
+    | ($first | esc),
+      "Run: \(.run | line | esc)",
       "Plan SHA-256: \(.plan_sha256 | code)",
       (if $n > 0 then "", "Changes:",
         ($c[:50][]
@@ -72,7 +81,7 @@ notify_details() {
            + (if .previous_address then " (moved from \(.previous_address | code))" else "" end)),
         (if $n > 50 then "  ... and \($n - 50) more (see the plan log)" else empty end)
       else empty end),
-      (if .build_url == "" then empty
+      (if (.build_url | test("^https://([a-z0-9-]+\\.)?console\\.(aws\\.amazon|amazonaws-us-gov|amazonaws)\\.(com|cn)/[^\\s<>|]+$") | not) then empty
        elif $fmt == "slack" then "", "<\(.build_url)|The full plan (build log)>"
        else "", "The full plan (build log):", "  \(.build_url)" end)' "$2"
 }
@@ -84,7 +93,7 @@ console_url() {
 plan_ready_body() {
   printf '%s (%s %s) has a plan waiting for approval. Nothing is applied yet.\n\n' "$WORKSPACE" "$TOOL" "${IAC_VERSION:-}"
   notify_details "$1" "$2"
-  printf '\n%s\n' "$(link "$1" "Approve in the console (the approval opens about a minute after this message)" "$(console_url)")"
+  printf '\n%s\n' "$(link "$1" "Approve in the console (the approval opens within a minute of this message)" "$(console_url)")"
   printf 'or, after reviewing the plan:\n  %s\n' \
     "$(code "$1" "terrarunner approve $WORKSPACE ${PIPELINE_EXECUTION_ID:-} --sha $(jq -r .plan_sha256 "$2")")"
 }
@@ -120,8 +129,10 @@ failed_main() {
     kind="failed"
   fi
   if [[ -n "$build" && -n "${LOG_GROUP:-}" ]]; then
+    local stream="$WORKSPACE"
+    case "$build" in *-gate:* | *-verify:*) stream="${WORKSPACE}_gate" ;; esac
     errors="$(aws logs filter-log-events --log-group-name "$LOG_GROUP" \
-      --log-stream-names "$WORKSPACE/${build#*:}" --filter-pattern '"TERRARUNNER: ERROR:"' \
+      --log-stream-names "$stream/${build#*:}" --filter-pattern '"TERRARUNNER: ERROR:"' \
       --output json 2>/dev/null | jq -r '[.events[].message | rtrimstr("\n")
         | sub("^TERRARUNNER: ERROR: "; "")] | unique | .[:5][]' || true)"
   fi
@@ -140,7 +151,7 @@ failed_body() {
   url="$(jq -r '.output.executionResult.externalExecutionUrl // empty' <<<"$FAILED_ACT")"
   commit="$(jq -r '.pipelineExecution.artifactRevisions[0].revisionId // empty' <<<"$FAILED_EX")"
   msg="$(jq -r '.pipelineExecution.artifactRevisions[0].revisionSummary // empty
-    | (try (fromjson | .CommitMessage) catch .) // "" | split("\n")[0]' <<<"$FAILED_EX")"
+    | . as $text | (try (fromjson | .CommitMessage) catch $text) // "" | split("\n")[0]' <<<"$FAILED_EX")"
   trigger="$(jq -r '.pipelineExecution.trigger.triggerType // empty' <<<"$FAILED_EX")"
   pushed_branch="$(jq -r '.pipelineExecution.trigger.triggerDetail // empty
     | (try (fromjson | .branchName) catch empty) // empty' <<<"$FAILED_EX")"
@@ -159,27 +170,27 @@ failed_body() {
   fi
   case "$FAILED_KIND" in
     "approval rejected")
-      printf 'Rejected by %s' "$(who "$(jq -r '.updatedBy // empty' <<<"$FAILED_ACT")")"
-      if [[ -n "$summary" ]]; then printf ': "%s"\n' "$summary"; else printf '\n'; fi
+      printf 'Rejected by %s' "$(esc "$fmt" "$(who "$(jq -r '.updatedBy // empty' <<<"$FAILED_ACT")")")"
+      if [[ -n "$summary" ]]; then printf ': "%s"\n' "$(esc "$fmt" "$summary")"; else printf '\n'; fi
       ;;
     *)
       if [[ -n "$FAILED_ERRORS" ]]; then
         printf 'Why:\n'
-        while IFS= read -r line; do printf '  %s\n' "$line"; done <<<"$FAILED_ERRORS"
+        while IFS= read -r line; do printf '  %s\n' "$(esc "$fmt" "$line")"; done <<<"$FAILED_ERRORS"
       fi
       if [[ -n "$FAILED_BUILD" ]]; then
         printf 'Errors from Terraform/OpenTofu are in the build log.\n'
       elif [[ -z "$FAILED_ERRORS" && -n "$summary" ]]; then
-        printf 'Why: %s\n' "$summary"
+        printf 'Why: %s\n' "$(esc "$fmt" "$summary")"
       fi
       ;;
   esac
   printf '\n'
   if [[ -n "$commit" ]]; then
     printf 'Run: commit %s' "$(code "$fmt" "${commit:0:12}")"
-    [[ -n "$msg" ]] && printf ' ("%s")' "$msg"
+    [[ -n "$msg" ]] && printf ' ("%s")' "$(esc "$fmt" "$msg")"
     case "$trigger" in
-      WebhookV2 | Webhook) printf ', push%s' "${pushed_branch:+ to $pushed_branch}" ;;
+      WebhookV2 | Webhook) printf ', push%s' "$(esc "$fmt" "${pushed_branch:+ to $pushed_branch}")" ;;
       StartPipelineExecution) printf ', started by hand' ;;
       CreatePipeline) printf ', pipeline created' ;;
       "") ;;

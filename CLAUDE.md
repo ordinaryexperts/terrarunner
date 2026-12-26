@@ -11,13 +11,13 @@ Phase 1 (foundations) is implemented and tested in a single-account sandbox inst
 - `make package`: writes `build/runner.zip` and `build/templates/*.yaml` (version, runner hash and buildspecs filled in). Deploy only the files in `build/templates/`: the ones in `src/templates/` contain placeholders.
 - `make lint`: cfn-lint on the packaged templates, shellcheck on `src/scripts`, and tflint on `examples/`. shellcheck and tflint run in Docker if they aren't installed.
 - `make publish`: uploads the runner bundle and templates to the core stack's runner bucket. Uses `AWS_PROFILE`/`AWS_REGION`; `CORE_STACK` defaults to `terrarunner-core`; override the version with `VERSION=...`.
-- `make test`: offline tests of the notifications, the gate, and the runner's plan and apply steps with real Terraform and OpenTofu (`tests/runner_test.sh terraform|opentofu` for one). They don't cover IAM, bucket policies or CodePipeline: test those by deploying to a sandbox AWS account (set `AWS_PROFILE` and `AWS_REGION`) and running real pipelines with both Terraform and OpenTofu.
+- `make test`: offline tests of the templates' policies, the notifications, the gate, verify, and the runner's plan and apply steps with real Terraform and OpenTofu (`tests/runner_test.sh terraform|opentofu` for one). They don't cover IAM, bucket policies or CodePipeline: test those by deploying to a sandbox AWS account (set `AWS_PROFILE` and `AWS_REGION`) and running real pipelines with both Terraform and OpenTofu.
 
 ## Layout
 
 - `src/templates/`: `core.yaml` (one per installation), `target-account.yaml` (each target account), `workspace.yaml` (one stack per workspace), `ci-access.yaml` (an OIDC role for one repository's pull-request CI, check pipelines only).
 - `src/buildspecs/`: put inline into `workspace.yaml` by `tools/package.py`.
-- `src/scripts/`: `terrarunner.sh` (plan/verify/apply runner), `gate.sh` (decides whether a run needs approval; must never run code from the repository), `notify.sh` (email and Slack messages, and the failed-run notify build) and `install-iac.sh` (verified Terraform/OpenTofu install). Shipped as a runner bundle pinned by SHA-256.
+- `src/scripts/`: `terrarunner.sh` (plan/apply runner), `gate.sh` (decides whether a run needs approval; must never run code from the repository), `verify.sh` (checks the state and the plan's results before an approval or apply, and sends the approval message; same rule), `notify.sh` (email and Slack messages, and the failed-run notify build) and `install-iac.sh` (verified Terraform/OpenTofu install). Shipped as a runner bundle pinned by SHA-256.
 - `src/keys/`: pinned HashiCorp and OpenTofu release-signing keys.
 - `examples/`: `basic` and `admin-workspace` (the `workspaces.yaml`-driven admin workspace).
 - `bin/terrarunner`: client CLI (runs on the user's machine; AWS CLI and jq), documented in the README. `skills/terrarunner/`: Claude Code skill for agents using it.

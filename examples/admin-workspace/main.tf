@@ -74,6 +74,7 @@ resource "aws_cloudformation_stack" "workspace" {
     ApprovalRequired          = tostring(try(each.value.approval, true))
     ApprovalTimeoutMinutes    = tostring(try(each.value.approval_timeout_minutes, 1440))
     ApplyBeforeMerge          = tostring(try(each.value.apply_before_merge, var.apply_before_merge))
+    CheckVariables            = try(each.value.check_variables, "shared")
     RemoteStateReadWorkspaces = join(",", try(each.value.remote_state_read, []))
   }
 

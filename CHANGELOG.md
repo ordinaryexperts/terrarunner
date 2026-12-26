@@ -14,7 +14,16 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - Apply also verifies the source and every file of the plan artifact against a digest taken at plan time, before using any of them.
 - Plan and check builds can read only pipeline sources in the artifacts bucket, not saved plans. Plan builds can write only plans, and check builds write nothing. The roles and the bucket policy both enforce it. **Breaking** for installs of an earlier development version: update the core stack and every workspace stack together (checks fail in workspaces that are behind the core stack), and start again any run that was planned before the update.
 - A gate build, which runs no code from the repository, decides whether a run needs approval and describes its commit and run options in the approval. It reads the branch's head from its own clone. Each main-pipeline run has one more short build, beside the plan.
-- Builds can use the repository connection only for their workspace's own repository.
+- The verify build has its own role, checks the form of the plan build's results, and sends the approval message. Plan builds can no longer send notifications.
+- Check, gate and verify builds log to their own streams (`<ws>_check/`, `<ws>_gate/`). The CI role can read only check pipelines' runs and logs. Update workspace stacks before CI access stacks.
+- Builds can use the repository connection only to read their workspace's own repository.
+- Plans can read the workspace's state and take its lock, but no longer write the state.
+- `CheckVariables: separate` (`check_variables` in `workspaces.yaml`) gives check runs their own variables, under `/terrarunner/<ws>/check/`, instead of the workspace's.
+- `RequirePermissionsBoundary` and `ProtectedPrincipalArns` on the target-account stack: an opt-in permissions boundary for apply roles that may create IAM roles in the tooling account.
+- The core stack's `RunnerPublisherArns` limits who can publish templates and the CLI. TerraRunner's own, target and CI roles never can.
+- `ci-access.yaml`: **Breaking**: `WorkspacePattern` has no default any more; set it (`*` for every workspace). New `GitHubOwnerId` and `GitHubRepositoryId`.
+- A plan warns when the workspace has no committed `.terraform.lock.hcl`.
+- Slack messages escape text that comes from commits, plans and people. The CLI removes terminal control characters from logs.
 - Target plan roles are denied reading TerraRunner's variables, state, saved plans and logs. `ProtectTerraRunner` also covers CI roles, branch locks and event rules. Update each target-account stack.
 - Notifications say the outcome first: `APPROVAL NEEDED`, `APPLY SUCCEEDED`, `PLAN FAILED`, `APPLY FAILED` or `APPROVAL REJECTED`, and whether anything was applied.
 - `make test`: offline tests of the runner, the gate and the notifications, with Terraform and OpenTofu.
@@ -25,7 +34,7 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - Runs of a commit that isn't the head of the workspace's branch (another branch, a tag or an older commit) are flagged `NOT THE HEAD OF <branch>` in the approval message, `terrarunner show` and the plan log.
 - Check pipelines (`terrarunner-<ws>_check`): plan-only runs of any pushed commit, with read-only state access.
 - Variables and secrets from SSM Parameter Store.
-- Notifications, the same message by email (`terrarunner-notifications` topic) and Slack (`terrarunner-chat` topic): plan waiting for approval (change list, hash, links, approve command) from the plan build, plan applied from the apply build, and run failed (where and why: the rejection and its comment, TerraRunner's own error, or the source error) from a notify build that each workspace's EventBridge rule starts. Runs with no changes send nothing. No CodeStar notification rule, so its service-linked role is no longer a prerequisite.
+- Notifications, the same message by email (`terrarunner-notifications` topic) and Slack (`terrarunner-chat` topic): plan waiting for approval (change list, hash, links, approve command) from the verify build, plan applied from the apply build, and run failed (where and why: the rejection and its comment, TerraRunner's own error, or the source error) from a notify build that each workspace's EventBridge rule starts. Runs with no changes send nothing. No CodeStar notification rule, so its service-linked role is no longer a prerequisite.
 - Plans whose only changes are data sources read again at apply time (such as scoped data sources in `check` blocks) count as no changes: they don't wait for approval or run Apply.
 - The admin workspace: manage all workspaces from one `workspaces.yaml`.
 - The `bin/terrarunner` CLI with JSON output. `--ref` takes a full commit SHA, or a branch or tag name looked up with `git ls-remote`.

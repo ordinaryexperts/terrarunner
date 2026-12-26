@@ -41,9 +41,36 @@ Parameters:
       Deny the apply role any change to TerraRunner itself (its roles,
       buckets, keys, pipelines, stacks and variables). Set to "false" only for
       the roles the admin workspace uses.
+  RequirePermissionsBoundary:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      For apply roles in the tooling account that may create IAM roles or
+      users. "true" puts a permissions boundary on the apply role that denies
+      changes to TerraRunner, and lets it create or change only roles and users
+      that carry the same boundary (the BoundaryPolicyArn output), so
+      ProtectTerraRunner can't be avoided through a new role. Every role and
+      user in the workspaces' code must then set permissions_boundary.
+  ProtectedPrincipalArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      With RequirePermissionsBoundary, existing roles and users the apply role
+      must never change, pass or assume. List every administrator of this
+      account, including the core stack's StateAdminPrincipalArns.
+
+Rules:
+  BoundaryIsForProtectedRoles:
+    RuleCondition: !Equals [!Ref RequirePermissionsBoundary, "true"]
+    Assertions:
+      - Assert: !Equals [!Ref ProtectTerraRunner, "true"]
+        AssertDescription: RequirePermissionsBoundary needs ProtectTerraRunner=true.
 
 Conditions:
   Protect: !Equals [!Ref ProtectTerraRunner, "true"]
+  RequireBoundary: !Equals [!Ref RequirePermissionsBoundary, "true"]
+  HasProtectedPrincipals: !Not [!Equals [!Join ["", !Ref ProtectedPrincipalArns], ""]]
 
 Resources:
   PlanRole:
@@ -124,6 +151,7 @@ Resources:
                   - !Sub
                     - "arn:*:iam::*:role/terrarunner/apply/terrarunner-${Names}-apply"
                     - Names: !Join ["-apply,arn:*:iam::*:role/terrarunner/apply/terrarunner-", !Ref AllowedWorkspaces]
+      PermissionsBoundary: !If [RequireBoundary, !Ref BoundaryPolicy, !Ref AWS::NoValue]
       ManagedPolicyArns: !If
         - Protect
         - !Split [",", !Join [",", [!Join [",", !Ref ApplyPolicyArns], !Ref ProtectPolicy]]]
@@ -194,6 +222,105 @@ Resources:
               ForAnyValue:StringLike:
                 kms:ResourceAliases: alias/terrarunner/*
 
+  # The same denies as ProtectPolicy (make test compares them), as a boundary:
+  # it caps the apply role and every role or user it creates, whatever their
+  # policies allow.
+  BoundaryPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: RequireBoundary
+    Properties:
+      ManagedPolicyName: !Sub "TerraRunnerBoundary${RoleNameSuffix}"
+      Path: /terrarunner-target/
+      Description: Permissions boundary that denies changes to TerraRunner's own resources.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Everything
+            Effect: Allow
+            Action: "*"
+            Resource: "*"
+          - Sid: OnlyWithThisBoundary
+            Effect: Deny
+            Action:
+              - iam:CreateRole
+              - iam:CreateUser
+              - iam:PutRolePermissionsBoundary
+              - iam:PutUserPermissionsBoundary
+              - iam:AttachRolePolicy
+              - iam:AttachUserPolicy
+              - iam:PutRolePolicy
+              - iam:PutUserPolicy
+            Resource: "*"
+            Condition:
+              StringNotEquals:
+                iam:PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/terrarunner-target/TerraRunnerBoundary${RoleNameSuffix}"
+          - Sid: KeepBoundaries
+            Effect: Deny
+            Action: [iam:DeleteRolePermissionsBoundary, iam:DeleteUserPermissionsBoundary]
+            Resource: "*"
+          - !If
+            - HasProtectedPrincipals
+            - Sid: ProtectedPrincipals
+              Effect: Deny
+              NotAction: [iam:Get*, iam:List*]
+              Resource: !Ref ProtectedPrincipalArns
+            - !Ref AWS::NoValue
+          - Sid: TerraRunnerIAM
+            Effect: Deny
+            NotAction: [iam:Get*, iam:List*]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-target/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-chat/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-ci/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:policy/terrarunner/*"
+              - !Sub "arn:${AWS::Partition}:iam::*:policy/terrarunner-target/*"
+          - Sid: TerraRunnerBuckets
+            Effect: Deny
+            Action: s3:*
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::terrarunner-state-*"
+              - !Sub "arn:${AWS::Partition}:s3:::terrarunner-artifacts-*"
+              - !Sub "arn:${AWS::Partition}:s3:::terrarunner-runner-*"
+          - Sid: TerraRunnerPipelines
+            Effect: Deny
+            NotAction: [codepipeline:Get*, codepipeline:List*, codebuild:BatchGet*, codebuild:List*]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:codepipeline:*:*:terrarunner-*"
+              - !Sub "arn:${AWS::Partition}:codebuild:*:*:project/terrarunner-*"
+          - Sid: TerraRunnerStacks
+            Effect: Deny
+            NotAction: [cloudformation:Describe*, cloudformation:List*, cloudformation:Get*]
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:*:*:stack/terrarunner-*/*"
+          - Sid: TerraRunnerVariablesAndNotifications
+            Effect: Deny
+            Action: [ssm:*, sns:*, logs:*]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner"
+              - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner/*"
+              - !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/terrarunner-locks/*"
+              - !Sub "arn:${AWS::Partition}:sns:*:*:terrarunner-*"
+              - !Sub "arn:${AWS::Partition}:logs:*:*:log-group:/terrarunner/*"
+          - Sid: TerraRunnerVariablesFromTheRoot
+            Effect: Deny
+            Action: ssm:GetParametersByPath
+            Resource: !Sub "arn:${AWS::Partition}:ssm:*:*:parameter/"
+          - Sid: TerraRunnerEvents
+            Effect: Deny
+            NotAction: [events:Describe*, events:List*]
+            Resource: !Sub "arn:${AWS::Partition}:events:*:*:rule/terrarunner-*"
+          - Sid: TerraRunnerKeys
+            Effect: Deny
+            Action: kms:*
+            Resource: "*"
+            Condition:
+              ForAnyValue:StringLike:
+                kms:ResourceAliases: alias/terrarunner/*
+
 Outputs:
   PlanRoleArn: { Value: !GetAtt PlanRole.Arn }
   ApplyRoleArn: { Value: !GetAtt ApplyRole.Arn }
+  BoundaryPolicyArn:
+    Condition: RequireBoundary
+    Description: Set this as permissions_boundary on every role and user in the workspaces' code.
+    Value: !Ref BoundaryPolicy

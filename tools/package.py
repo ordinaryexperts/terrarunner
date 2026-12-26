@@ -28,6 +28,7 @@ def build_runner(version: str) -> tuple[pathlib.Path, str, str]:
         (SRC / "scripts/install-iac.sh", "install-iac.sh"),
         (SRC / "scripts/notify.sh", "notify.sh"),
         (SRC / "scripts/gate.sh", "gate.sh"),
+        (SRC / "scripts/verify.sh", "verify.sh"),
         *[(p, f"keys/{p.name}") for p in sorted((SRC / "keys").glob("*.asc"))],
     ]
     out = BUILD / "runner.zip"

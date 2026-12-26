@@ -1,4 +1,6 @@
 version: 0.2
+env:
+  exported-variables: [SUMMARY, PLAN_SHA256, INPUTS_SHA256, BUILD_URL]
 phases:
   install:
     commands:
@@ -7,4 +9,5 @@ phases:
       - unzip -q -o /tmp/runner.zip -d /tmp/terrarunner
   build:
     commands:
-      - bash /tmp/terrarunner/terrarunner.sh verify
+      - bash /tmp/terrarunner/verify.sh
+      - set -a; . /tmp/verify.env; set +a

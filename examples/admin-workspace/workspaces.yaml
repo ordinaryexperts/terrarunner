@@ -13,6 +13,8 @@
 #   trigger_subdirectories: true      # false: only files directly in directory
 #                                     # (when directory contains other workspaces)
 #   extra_trigger_paths: [modules/**] # its own directory always triggers
+#   check_variables: separate         # default: shared. Checks get only the variables
+#                                     # under /terrarunner/<name>/check/ (see the README)
 #   remote_state_read: [network-dev]  # workspaces whose state it may read
 #   repository: owner/repo            # default: repository in terraform.tfvars
 #   branch: main                      # default: branch in terraform.tfvars

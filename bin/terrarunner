@@ -70,7 +70,8 @@ valid_ws() {
 pipeline_of() {
   local ws="$1" ex="$2" p err try
   for try in 1 2 3 4 5 6 7; do
-    for p in "$(main_pipeline "$ws")" "$(check_pipeline "$ws")"; do
+    # Checks first: CI roles can't read the main pipeline's runs.
+    for p in "$(check_pipeline "$ws")" "$(main_pipeline "$ws")"; do
       if err="$(aws codepipeline get-pipeline-execution --pipeline-name "$p" \
         --pipeline-execution-id "$ex" --output json 2>&1 >/dev/null)"; then
         echo "$p"
@@ -108,7 +109,10 @@ build_log() {
   while :; do
     resp="$(aws logs get-log-events --log-group-name "$group" --log-stream-name "$stream" \
       --start-from-head ${tok:+--next-token "$tok"} --output json)"
-    jq -j '.events[] | .message | if endswith("\n") then . else . + "\n" end' <<<"$resp"
+    # Without control characters (except tab and newline): a log can't hide or
+    # rewrite lines in the reader's terminal.
+    jq -j '.events[] | .message | gsub("[\u0000-\u0008\u000b-\u001f\u007f-\u009f]"; "")
+      | if endswith("\n") then . else . + "\n" end' <<<"$resp"
     next="$(jq -r '.nextForwardToken' <<<"$resp")"
     [[ "$next" == "$tok" ]] && break
     tok="$next"
@@ -318,7 +322,8 @@ case "$cmd" in
         workspace: $ws, pipeline: $p, execution_id: $ex, status: $st,
         kind: (if ($p | endswith("_check")) then "check" else "run" end),
         plan_status: ($a.status // null),
-        plan: (($a.output.outputVariables // {}) + $gate),
+        plan: (($a.output.outputVariables // {}) + $gate
+          + ($a.output.executionResult.externalExecutionUrl | if . then {BUILD_URL: .} else {} end)),
         changes: [$lines[] | capture("^TERRARUNNER: CHANGE (?<action>\\S+) (?<rest>.*)$")
           | (.rest | capture("^(?<address>.*?)(?: \\((?:moved from (?<moved_from>.*)|(?<import>import))\\))?$"))
             as $r | {action, address: $r.address}

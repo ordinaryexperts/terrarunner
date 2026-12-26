@@ -37,6 +37,14 @@ Parameters:
       state and plan artifacts directly, besides TerraRunner's own roles. For
       example an SSO admin role. Everyone else is denied, including account
       administrators.
+  RunnerPublisherArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      IAM principal ARN patterns (wildcards allowed) that may publish to the
+      runner bucket: the templates the admin workspace deploys and the CLI
+      that CI runs. Recommended. Empty: any principal whose IAM policies allow
+      it, except TerraRunner's own roles and its target and CI roles.
   NotificationEmail:
     Type: String
     Default: ""
@@ -57,6 +65,7 @@ Parameters:
     AllowedValues: [30, 60, 90, 180, 365, 400, 545, 731, 1827, 3653]
 
 Conditions:
+  HasRunnerPublishers: !Not [!Equals [!Join ["", !Ref RunnerPublisherArns], ""]]
   CreateConnection: !Equals [!Ref ConnectionArn, ""]
   HasEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
   HasSlack: !And
@@ -82,7 +91,7 @@ Resources:
             Effect: Allow
             Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
             Action:
-              - kms:Create*
+              - kms:CreateAlias
               - kms:Describe*
               - kms:Enable*
               - kms:List*
@@ -319,6 +328,30 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: "false"
+
+          # Builds and target roles run workspace code: they never publish.
+          - Sid: WorkspacesNeverPublish
+            Effect: Deny
+            Principal: "*"
+            Action: [s3:PutObject*, s3:DeleteObject*]
+            Resource: !Sub "${RunnerBucket.Arn}/*"
+            Condition:
+              ArnLike:
+                aws:PrincipalArn:
+                  - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner/*"
+                  - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-target/*"
+                  - !Sub "arn:${AWS::Partition}:iam::*:role/terrarunner-ci/*"
+          - !If
+            - HasRunnerPublishers
+            - Sid: OnlyPublishersPublish
+              Effect: Deny
+              Principal: "*"
+              Action: [s3:PutObject*, s3:DeleteObject*]
+              Resource: !Sub "${RunnerBucket.Arn}/*"
+              Condition:
+                ArnNotLike:
+                  aws:PrincipalArn: !Ref RunnerPublisherArns
+            - !Ref AWS::NoValue
 
   # ---- Logs ---------------------------------------------------------------
   # One log group; each workspace writes streams named <workspace>/<build-id>,
