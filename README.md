@@ -4,7 +4,7 @@
 
 TerraRunner runs your infrastructure-as-code workflow inside your own AWS account with CodePipeline, CodeBuild, S3, IAM, KMS and CloudWatch. There are no servers, containers or databases to run, and no SaaS control plane. You install it with CloudFormation, and each workspace is a pipeline that plans on every merge, waits for an approver, and then applies exactly the plan that was approved.
 
-It's in the same space as tools like Atlantis, but has nothing to host. Moving workspaces off Terraform Cloud / HCP Terraform is a supported use case (see [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)).
+Moving workspaces off Terraform Cloud / HCP Terraform is a supported use case (see [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)).
 
 > **Status: early release (0.1).** Tested with Terraform and OpenTofu in a single-account install (the tooling account is also the target account) and in a cross-account install in an AWS Organization: a separate tooling account running workspaces in several member accounts. A Terraform Cloud inventory tool is still to come. Expect breaking changes before 1.0.
 
@@ -418,7 +418,7 @@ A typical agent loop:
 
 ### Pull-request plans in CI
 
-Your CI can plan every pull request and show the results on it, like speculative plans in Terraform Cloud. `bin/terrarunner-pr-check` runs in a pull-request job:
+Your CI can plan every pull request and show the results on it. `bin/terrarunner-pr-check` runs in a pull-request job:
 1. It lists the files the pull request changes and finds the workspaces that use them (`terrarunner affected`, with each pipeline's own file filters).
 2. It starts a check of the pull request's commit in each of those workspaces and waits for them.
 3. It reports the results on the pull request (see below). Each result has the summary, the changes, the check run's ID and the plan hash.
