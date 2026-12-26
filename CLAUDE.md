@@ -34,7 +34,7 @@ Template rules learned the hard way:
 
 ## What TerraRunner is
 
-TerraRunner is an open-source, AWS-native way to run a Terraform/OpenTofu plan → approve → apply workflow from Ordinary Experts (MIT license). It sits in the same space as tools like Atlantis. Don't describe it as a "Terraform Cloud alternative" or "replacement": Terraform releases after 1.5.7 are under the BUSL license, which restricts products that compete with HashiCorp's paid offerings. Migrating off Terraform Cloud is a supported use case.
+TerraRunner is an open-source, AWS-native way to run a Terraform/OpenTofu plan → approve → apply workflow from Ordinary Experts (MIT license). Describe what it does; don't compare it with other products in the README or announcements. Don't describe it as a "Terraform Cloud alternative" or "replacement": Terraform releases after 1.5.7 are under the BUSL license, which restricts products that compete with HashiCorp's paid offerings. Migrating off Terraform Cloud is a supported use case.
 
 ## Architectural constraints (from the spec)
 
