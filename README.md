@@ -6,7 +6,7 @@ TerraRunner runs your infrastructure-as-code workflow inside your own AWS accoun
 
 It's in the same space as tools like Atlantis, but has nothing to host. Moving workspaces off Terraform Cloud / HCP Terraform is a supported use case (see [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)).
 
-> **Status: pre-release (0.1).** Tested with Terraform and OpenTofu in a single-account install (the tooling account is also the target account) and in a cross-account install in an AWS Organization: a separate tooling account running workspaces in several member accounts. Automated tests and a Terraform Cloud inventory tool are still to come. Expect breaking changes before 1.0.
+> **Status: early release (0.1).** Tested with Terraform and OpenTofu in a single-account install (the tooling account is also the target account) and in a cross-account install in an AWS Organization: a separate tooling account running workspaces in several member accounts. A Terraform Cloud inventory tool is still to come. Expect breaking changes before 1.0.
 
 ## Contents
 
@@ -117,9 +117,10 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 ### 1. Core stack (tooling account)
 
 ```sh
+git clone --branch v0.1.0 https://github.com/ordinaryexperts/terrarunner.git && cd terrarunner
 make package
 aws cloudformation deploy --stack-name terrarunner-core \
-  --template-file build/templates/core.yaml \
+  --template-file build/templates/core.yaml --capabilities CAPABILITY_IAM \
   --parameter-overrides StateAdminPrincipalArns=<ARN pattern of your break-glass/admin role> \
     NotificationEmail=<optional address> \
     SlackWorkspaceId=<optional> SlackChannelId=<optional>
@@ -174,10 +175,12 @@ aws cloudformation deploy --stack-name terrarunner-target-admin \
    ```sh
    aws cloudformation deploy --stack-name terrarunner-ws-admin \
      --template-file build/templates/workspace.yaml --capabilities CAPABILITY_NAMED_IAM \
+     --s3-bucket terrarunner-runner-<tooling account>-<region> --s3-prefix deploy \
      --parameter-overrides WorkspaceName=admin Directory=terrarunner/admin \
        Tool=terraform IacVersion=1.17.3 ApplyRoleName=TerraRunnerApplyAdmin \
        RepositoryId=<owner>/<repo> Branch=main
    ```
+   The template is too big to send directly, so this uploads it to the runner bucket first.
 4. The pipeline runs once by itself. Approve its plan, and every workspace pipeline is created. Each new pipeline then runs its first plan.
 
 You can also create single workspaces without the admin workspace: deploy `workspace.yaml` once per workspace, as in step 3.
@@ -214,7 +217,7 @@ provider "aws" {} # region and credentials come from the pipeline
   - The plan covers only those resources and what they depend on. The approval message starts with `Run: TARGETED: ...` or `REPLACE: ...`, and apply runs exactly that saved plan.
   - Values that aren't resource addresses fail the plan. Push-triggered runs never use run options.
   - Targeting is for exceptional cases (Terraform and OpenTofu both warn about it). After a targeted apply, the next full run shows the remaining changes.
-- **Upgrading TerraRunner.** Run `make publish`. If `core.yaml` changed, update the core stack first (`aws cloudformation update-stack --stack-name terrarunner-core --template-url <the new core.yaml URL>` with the same parameter list as below): workspace stacks import its outputs, such as the Slack topic. Then point `workspace_template_url` at the new version, and approve the admin plan, which shows N to change. Then update the admin workspace's own stack, which it doesn't manage (an apply would rebuild the pipeline running it). Keep its parameters; new parameters take their defaults:
+- **Upgrading TerraRunner.** Check out the new release's tag and run `make publish`. If `core.yaml` changed, update the core stack first (`aws cloudformation update-stack --stack-name terrarunner-core --template-url <the new core.yaml URL> --capabilities CAPABILITY_IAM` with the same parameter list as below): workspace stacks import its outputs, such as the Slack topic. Then point `workspace_template_url` at the new version, and approve the admin plan, which shows N to change. Then update the admin workspace's own stack, which it doesn't manage (an apply would rebuild the pipeline running it). Keep its parameters; new parameters take their defaults:
   ```sh
   aws cloudformation update-stack --stack-name terrarunner-ws-admin \
     --template-url <the new workspace_template_url> --capabilities CAPABILITY_NAMED_IAM \

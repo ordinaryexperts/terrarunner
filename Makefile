@@ -17,7 +17,9 @@ SHELL := /bin/bash
 CORE_STACK ?= terrarunner-core
 GIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null)
 GIT_DIRTY := $(shell git status --porcelain 2>/dev/null | head -c1)
-VERSION ?= $(shell cat VERSION)$(if $(GIT_SHA),+$(GIT_SHA),-dev)$(if $(GIT_DIRTY),.dirty,)
+# A clean checkout of the release's tag is that version; anything else says which commit.
+RELEASED := $(if $(GIT_DIRTY),,$(shell git tag --points-at HEAD 2>/dev/null | grep -Fx "v$$(cat VERSION)"))
+VERSION ?= $(shell cat VERSION)$(if $(RELEASED),,$(if $(GIT_SHA),+$(GIT_SHA),-dev)$(if $(GIT_DIRTY),.dirty,))
 
 SHELLCHECK ?= $(if $(shell command -v shellcheck),shellcheck,docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.10.0)
 TFLINT ?= $(if $(shell command -v tflint),tflint,docker run --rm -v "$(CURDIR)":/data -w /data ghcr.io/terraform-linters/tflint:v0.55.1)

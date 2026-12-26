@@ -2,7 +2,7 @@
 
 All notable changes to TerraRunner are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes: they're marked **Breaking**, with what to do.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-26
 
 The first release: a plan → approve → apply pipeline for Terraform and OpenTofu, built only from AWS managed services.
 
@@ -47,7 +47,7 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - The admin workspace example warns in every plan when its own stack is behind `workspace_template_url`, or follows a different repository or branch; the README's upgrade steps now include updating that stack.
 - Workspaces on more than one provider or organization: `workspace.yaml` takes an optional `ConnectionArn` (`connection` in the admin workspace's `workspaces.yaml`); without it, a workspace uses the core stack's connection.
 - A README section on multi-team installs: how to keep teams apart today, and the planned team support.
-- A README section on applying before merge: the risks of applying from a branch today, and the planned `apply_before_merge` workspaces.
+- A README section on applying before merge: the risks of applying from a branch by hand, and `apply_before_merge` workspaces.
 
 ### Upgrading a pre-release (0.1.0-dev) install
 
