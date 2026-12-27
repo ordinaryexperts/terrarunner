@@ -17,6 +17,10 @@ Metadata:
         Parameters: [TargetAccountId, PlanRoleName, ApplyRoleName]
       - Label: { default: Approval }
         Parameters: [ApprovalRequired, ApprovalTimeoutMinutes, ApplyBeforeMerge]
+      - Label: { default: Drift detection }
+        Parameters: [DriftSchedule]
+      - Label: { default: Team }
+        Parameters: [Team, TeamNotifications]
       - Label: { default: Advanced }
         Parameters: [RemoteStateReadWorkspaces, ComputeType, ApplyTimeoutMinutes, CoreStackName]
 
@@ -117,6 +121,27 @@ Parameters:
       /terrarunner/<workspace>/check/vars/ and check/env/. Check runs may run
       unmerged code: use "separate" when the workspace's variables hold
       credentials that can change things.
+  DriftSchedule:
+    Type: String
+    Default: ""
+    AllowedPattern: "^((rate|cron)\\([^()]+\\))?$"
+    Description: >-
+      When to check for drift, as an EventBridge Scheduler expression in UTC,
+      e.g. rate(1 day) or cron(0 6 ? * MON-FRI *). Each check plans the head
+      of Branch without applying, and sends a message if AWS and the code
+      don't match. Empty means no drift checks.
+  Team:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([a-z][a-z0-9]{0,19})?$"
+    Description: Optional. The team that owns this workspace (tag terrarunner:team). See team.yaml.
+  TeamNotifications:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" sends this workspace's messages to its team's topics (from
+      team.yaml) instead of the core stack's. Needs Team.
   RemoteStateReadWorkspaces:
     Type: CommaDelimitedList
     Default: ""
@@ -137,9 +162,17 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref ApprovalRequired, "true"]
         AssertDescription: ApplyBeforeMerge "true" needs ApprovalRequired "true".
+  TeamNotificationsNeedTeam:
+    RuleCondition: !Equals [!Ref TeamNotifications, "true"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref Team, ""]]
+        AssertDescription: TeamNotifications "true" needs Team.
 
 Conditions:
   SeparateCheckVariables: !Equals [!Ref CheckVariables, separate]
+  HasDrift: !Not [!Equals [!Ref DriftSchedule, ""]]
+  HasTeam: !Not [!Equals [!Ref Team, ""]]
+  TeamTopics: !Equals [!Ref TeamNotifications, "true"]
   SameAccount: !Equals [!Ref TargetAccountId, ""]
   UseCoreConnection: !Equals [!Ref ConnectionArn, ""]
   NeedsApproval: !Equals [!Ref ApprovalRequired, "true"]
@@ -324,8 +357,8 @@ Resources:
                 Effect: Allow
                 Action: sns:Publish
                 Resource:
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
+                  - !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-notifications", { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }]
+                  - !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-chat", { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }]
               # Apply before merge: a branch apply records the branch lock.
               - !If
                 - IsApplyBeforeMerge
@@ -526,7 +559,9 @@ Resources:
               - Sid: RunOptions
                 Effect: Allow
                 Action: codepipeline:GetPipelineExecution
-                Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}_check"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}_check"
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}_drift"
               - Sid: AssumeCheckRoles
                 Effect: Allow
                 Action: sts:AssumeRole
@@ -687,8 +722,8 @@ Resources:
                 Effect: Allow
                 Action: sns:Publish
                 Resource:
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
+                  - !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-notifications", { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }]
+                  - !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-chat", { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }]
 
   VerifyProject:
     Type: AWS::CodeBuild::Project
@@ -714,8 +749,8 @@ Resources:
           - { Name: RUNNER_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" } }
           - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
-          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
-          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
+          - { Name: NOTIFY_TOPIC_ARN, Value: !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-notifications", { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }] }
+          - { Name: CHAT_TOPIC_ARN, Value: !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-chat", { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }] }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -755,8 +790,8 @@ Resources:
           - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
           - { Name: APPLY_BEFORE_MERGE, Value: !Ref ApplyBeforeMerge }
-          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
-          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
+          - { Name: NOTIFY_TOPIC_ARN, Value: !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-notifications", { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }] }
+          - { Name: CHAT_TOPIC_ARN, Value: !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-chat", { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }] }
           - { Name: PIPELINE_NAME, Value: !Sub "terrarunner-${WorkspaceName}" }
       LogsConfig:
         CloudWatchLogs:
@@ -1115,6 +1150,7 @@ Resources:
           Value: !Ref WorkspaceName
         - Key: "terrarunner:pipeline"
           Value: main
+        - !If [HasTeam, { Key: "terrarunner:team", Value: !Ref Team }, !Ref AWS::NoValue]
 
   # Plan-only checks of any pushed commit (start-pipeline-execution with
   # --source-revisions), e.g. a feature branch before merge. No triggers, no
@@ -1165,6 +1201,7 @@ Resources:
           Value: !Ref WorkspaceName
         - Key: "terrarunner:pipeline"
           Value: check
+        - !If [HasTeam, { Key: "terrarunner:team", Value: !Ref Team }, !Ref AWS::NoValue]
 
   # Notifications, the same message to email (the core's email topic) and
   # Slack (its chat topic): the verify build when a plan waits for approval,
@@ -1207,13 +1244,25 @@ Resources:
               - Sid: ReadRun
                 Effect: Allow
                 Action: [codepipeline:GetPipelineExecution, codepipeline:ListActionExecutions]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
+                  - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}_drift"
+              # A drift message says if a run is in progress, and none is
+              # sent while a branch applied before merge locks the workspace.
+              - Sid: ReadRuns
+                Effect: Allow
+                Action: codepipeline:ListPipelineExecutions
                 Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
+              - Sid: BranchLock
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner-locks/${WorkspaceName}"
               - Sid: Notify
                 Effect: Allow
                 Action: sns:Publish
                 Resource:
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }
-                  - { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }
+                  - !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-notifications", { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }]
+                  - !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-chat", { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }]
 
   NotifyProject:
     Type: AWS::CodeBuild::Project
@@ -1229,13 +1278,15 @@ Resources:
         Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
         EnvironmentVariables:
           - { Name: WORKSPACE, Value: !Ref WorkspaceName }
+          - { Name: BRANCH, Value: !Ref Branch }
           - { Name: PIPELINE_NAME, Value: !Ref Pipeline }
+          - { Name: NOTIFY_ABOUT, Value: failed }
           - { Name: LOG_GROUP, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-LogGroup" } }
           - { Name: RUNNER_BUCKET, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-RunnerBucket" } }
           - { Name: RUNNER_KEY, Value: "@@RUNNER_KEY@@" }
           - { Name: RUNNER_SHA256, Value: "@@RUNNER_SHA256@@" }
-          - { Name: NOTIFY_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" } }
-          - { Name: CHAT_TOPIC_ARN, Value: { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" } }
+          - { Name: NOTIFY_TOPIC_ARN, Value: !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-notifications", { "Fn::ImportValue": !Sub "${CoreStackName}-NotificationTopicArn" }] }
+          - { Name: CHAT_TOPIC_ARN, Value: !If [TeamTopics, !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-${Team}-chat", { "Fn::ImportValue": !Sub "${CoreStackName}-ChatTopicArn" }] }
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
@@ -1290,6 +1341,115 @@ Resources:
             InputTemplate: |
               {"environmentVariablesOverride": [{"name": "PIPELINE_EXECUTION_ID", "value": "<execution>", "type": "PLAINTEXT"}]}
 
+  # ---- Drift detection ------------------------------------------------------
+  # On DriftSchedule, plans the head of Branch with the check build (read-only
+  # state, no lock, no apply). A pipeline of its own, because the event of a
+  # finished run doesn't say what started it: only the schedule may start this
+  # one, so no check of unmerged code can pass for drift.
+  DriftPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Condition: HasDrift
+    DependsOn: CheckStateRole
+    Properties:
+      Name: !Sub "terrarunner-${WorkspaceName}_drift"
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: { "Fn::ImportValue": !Sub "${CoreStackName}-ArtifactBucket" }
+        EncryptionKey:
+          Type: KMS
+          Id: { "Fn::ImportValue": !Sub "${CoreStackName}-DataKeyArn" }
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: Source
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: "1" }
+              Configuration:
+                ConnectionArn: !If [UseCoreConnection, { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }, !Ref ConnectionArn]
+                FullRepositoryId: !Ref RepositoryId
+                BranchName: !Ref Branch
+                DetectChanges: false
+              OutputArtifacts: [{ Name: SourceOutput }]
+        - Name: Plan
+          Actions:
+            - Name: Plan
+              Namespace: Plan
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: "1" }
+              InputArtifacts: [{ Name: SourceOutput }]
+              Configuration:
+                ProjectName: !Ref CheckProject
+                EnvironmentVariables: !Sub '[{"name":"PIPELINE_EXECUTION_ID","value":"#{codepipeline.PipelineExecutionId}","type":"PLAINTEXT"},{"name":"PIPELINE_NAME","value":"terrarunner-${WorkspaceName}_drift","type":"PLAINTEXT"}]'
+      Tags:
+        - Key: "terrarunner:workspace"
+          Value: !Ref WorkspaceName
+        - Key: "terrarunner:pipeline"
+          Value: drift
+        - !If [HasTeam, { Key: "terrarunner:team", Value: !Ref Team }, !Ref AWS::NoValue]
+
+  DriftScheduleRole:
+    Type: AWS::IAM::Role
+    Condition: HasDrift
+    Properties:
+      RoleName: !Sub "terrarunner-${WorkspaceName}-drift"
+      Path: /terrarunner/notify/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start-drift-check
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: codepipeline:StartPipelineExecution
+                Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${DriftPipeline}"
+
+  DriftCheckSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasDrift
+    Properties:
+      Name: !Sub "terrarunner-${WorkspaceName}-drift"
+      Description: !Sub "TerraRunner ${WorkspaceName}: check for drift"
+      ScheduleExpression: !Ref DriftSchedule
+      # Workspaces with the same schedule don't all start at once.
+      FlexibleTimeWindow: { Mode: FLEXIBLE, MaximumWindowInMinutes: 15 }
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${DriftPipeline}"
+        RoleArn: !GetAtt DriftScheduleRole.Arn
+
+  # The notify build reads the result, and sends a message if there's drift or
+  # the check failed.
+  DriftRule:
+    Type: AWS::Events::Rule
+    Condition: HasDrift
+    Properties:
+      Name: !Sub "terrarunner-${WorkspaceName}-drift"
+      Description: !Sub "TerraRunner ${WorkspaceName}: read the result of a drift check"
+      EventPattern:
+        source: [aws.codepipeline]
+        detail-type: [CodePipeline Pipeline Execution State Change]
+        detail:
+          pipeline: [!Ref DriftPipeline]
+          state: [SUCCEEDED, FAILED]
+      Targets:
+        - Id: notify
+          Arn: !GetAtt NotifyProject.Arn
+          RoleArn: !GetAtt FailedRunRole.Arn
+          InputTransformer:
+            InputPathsMap:
+              execution: $.detail.execution-id
+              pipeline: $.detail.pipeline
+            InputTemplate: |
+              {"environmentVariablesOverride": [{"name": "PIPELINE_EXECUTION_ID", "value": "<execution>", "type": "PLAINTEXT"}, {"name": "PIPELINE_NAME", "value": "<pipeline>", "type": "PLAINTEXT"}, {"name": "NOTIFY_ABOUT", "value": "drift", "type": "PLAINTEXT"}]}
+
   # ---- Who can see, run and approve ---------------------------------------
   # Attach to people, groups, SSO permission sets or agents' roles:
   #   viewer    read runs, plan results and build logs
@@ -1318,6 +1478,8 @@ Resources:
               - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}/*"
               - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${CheckPipeline}"
               - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${CheckPipeline}/*"
+              - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}_drift"
+              - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${WorkspaceName}_drift/*"
           - Sid: Builds
             Effect: Allow
             Action: [codebuild:BatchGetBuilds, codebuild:ListBuildsForProject, codebuild:BatchGetProjects]

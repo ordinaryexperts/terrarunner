@@ -3,7 +3,7 @@
 
 Kept: every role, project, stage, condition, approval, variable and event rule.
 Changed:
-  - the core has no Slack channel resource (its topic stays)
+  - the core and team stacks have no Slack channel resource (their topics stay)
   - sources come from S3, not a repository connection
   - every build is a stand-in: the emulator imitates a small shell, without the
     AWS CLI or jq. run.env in the source says what the builds report
@@ -59,14 +59,17 @@ def spec(text, project, body):
 
 
 core = (ROOT / "build/templates/core.yaml").read_text()
+team = (ROOT / "build/templates/team.yaml").read_text()
+team = replace(team, r"^  SlackChannel:\n(?:(?:    .*)?\n)*?(?=  # ---- Who)", "", 1)
 core = replace(core, r"^  SlackChannel:\n(?:(?:    .*)?\n)*?(?=  # ---- Source)", "", 1)
-core = replace(
-    core,
+INSECURE = (
     r"^          - Sid: DenyInsecureTransport\n            Effect: Deny\n            Principal: \"\*\"\n            Action: sns:Publish\n"
-    r"(?:            .*\n)+",
-    '          - { Sid: Publish, Effect: Allow, Principal: { AWS: !Ref AWS::AccountId }, Action: sns:Publish, Resource: "*" }\n',
-    2,
+    r"(?:            .*\n)+"
 )
+PUBLISH = '          - { Sid: Publish, Effect: Allow, Principal: { AWS: !Ref AWS::AccountId }, Action: sns:Publish, Resource: "*" }\n'
+core = replace(core, INSECURE, PUBLISH, 2)
+team = replace(team, INSECURE, PUBLISH, 2)
+(OUT / "team.yaml").write_text(team)
 core = replace(core, r"^  ArtifactBucketPolicy:\n(?:(?:    .*)?\n)*?(?=  # Runner bundle)", "", 1)
 (OUT / "core.yaml").write_text(core)
 
@@ -78,7 +81,7 @@ ws = replace(
     r'Provider: CodeStarSourceConnection, Version: "1" \}\n( +)Configuration:\n(?:\1  .*\n)+',
     r'Provider: S3, Version: "1" }\n\1Configuration: '
     r'{ S3Bucket: terrarunner-test-source, S3ObjectKey: !Sub "${WorkspaceName}.zip", PollForSourceChanges: false }\n',
-    3,
+    4,
 )
 ws = replace(ws, r"^      Triggers:\n(?:        .*\n)+", "", 1)
 for project, body in BUILDS.items():

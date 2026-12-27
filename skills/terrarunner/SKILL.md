@@ -35,7 +35,7 @@ TerraRunner runs Terraform/OpenTofu as AWS CodePipeline pipelines, one per works
 
 | Command | Purpose |
 |---|---|
-| `terrarunner list` | workspaces |
+| `terrarunner list [--team TEAM]` | workspaces |
 | `terrarunner status WS [--json]` | stages, pending approvals, recent runs |
 | `terrarunner check WS [--ref REF] [--target ADDR]... [--replace ADDR]...` | plan-only run of a pushed commit |
 | `terrarunner run WS [--ref REF] [--target ADDR]... [--replace ADDR]...` | real run; always waits for a person before applying |

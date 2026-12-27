@@ -24,10 +24,10 @@ VERSION ?= $(shell cat VERSION)$(if $(RELEASED),,$(if $(GIT_SHA),+$(GIT_SHA),-de
 SHELLCHECK ?= $(if $(shell command -v shellcheck),shellcheck,docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.10.0)
 TFLINT ?= $(if $(shell command -v tflint),tflint,docker run --rm -v "$(CURDIR)":/data -w /data ghcr.io/terraform-linters/tflint:v0.55.1)
 SCRIPTS := src/scripts/terrarunner.sh src/scripts/install-iac.sh src/scripts/notify.sh src/scripts/gate.sh src/scripts/verify.sh bin/terrarunner bin/terrarunner-pr-check
-TESTS := tests/runner_test.sh tests/notify_test.sh tests/gate_test.sh tests/verify_test.sh tests/cli_test.sh tests/aws_test.sh tests/emulator_test.sh tests/aws/infra/probe.sh tests/bin/aws tests/bin/iac
+TESTS := tests/runner_test.sh tests/notify_test.sh tests/gate_test.sh tests/verify_test.sh tests/cli_test.sh tests/teams_test.sh tests/aws_test.sh tests/emulator_test.sh tests/aws/infra/probe.sh tests/bin/aws tests/bin/iac
 CLI := bin/terrarunner bin/terrarunner-pr-check
 
-.PHONY: package lint lint-cfn lint-sh lint-tf test test-templates test-notify test-gate test-verify test-cli test-terraform test-opentofu test-emulator test-aws publish urls clean version
+.PHONY: package lint lint-cfn lint-sh lint-tf test test-templates test-notify test-gate test-verify test-cli test-teams test-terraform test-opentofu test-emulator test-aws publish urls clean version
 
 version:
 	@echo $(VERSION)
@@ -47,10 +47,14 @@ lint-tf:
 	@for d in examples/*/; do echo "tflint $$d"; $(TFLINT) --chdir="$$d"; done
 
 # No AWS account needed: real Terraform/OpenTofu, local state, a stand-in AWS CLI.
-test: test-templates test-notify test-gate test-verify test-cli test-terraform test-opentofu
+test: test-templates test-notify test-gate test-verify test-cli test-teams test-terraform test-opentofu
 
 test-templates:
 	tests/templates_test.py
+
+# The admin workspace's team rules: TOOL=terraform (default) or opentofu.
+test-teams:
+	tests/teams_test.sh $(TOOL)
 
 test-cli:
 	tests/cli_test.sh
@@ -94,7 +98,7 @@ publish: package
 urls:
 	@bucket="$(runner_bucket)"; region="$$(aws configure get region || echo "$${AWS_REGION:-}")"; \
 	base="https://$$bucket.s3.$$region.amazonaws.com/templates/$(VERSION)"; \
-	for t in core target-account workspace ci-access; do echo "$$t: $$base/$$t.yaml"; done; \
+	for t in core target-account workspace team ci-access; do echo "$$t: $$base/$$t.yaml"; done; \
 	echo "workspace quick-create: https://$$region.console.aws.amazon.com/cloudformation/home?region=$$region#/stacks/quickcreate?templateURL=$$base/workspace.yaml&stackName=terrarunner-ws-"
 
 clean:

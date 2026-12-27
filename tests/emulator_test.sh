@@ -122,7 +122,8 @@ aws s3 cp --only-show-errors "$here/../build/runner.zip" "s3://terrarunner-runne
 queue="$(aws sqs create-queue --queue-name messages --query QueueUrl --output text)"
 aws sqs set-queue-attributes --queue-url "$queue" --attributes "$(jq -cn '{Policy: ({Version: "2012-10-17", Statement: [{Effect: "Allow",
   Principal: {Service: "sns.amazonaws.com"}, Action: "sqs:SendMessage", Resource: "*"}]} | tostring)}')"
-for t in notifications chat; do
+stack terrarunner-team-pay team.yaml Team=pay
+for t in notifications chat team-pay-notifications; do
   aws sns subscribe --topic-arn "arn:aws:sns:us-east-1:000000000000:terrarunner-$t" --protocol sqs \
     --notification-endpoint arn:aws:sqs:us-east-1:000000000000:messages >/dev/null
 done
@@ -133,6 +134,9 @@ for w in app=true stops=true auto=false; do
   stack "terrarunner-ws-${w%=*}" workspace.yaml WorkspaceName="${w%=*}" ApprovalRequired="${w#*=}" RepositoryId=o/r Branch=main \
     Directory=infra Tool=opentofu IacVersion=1.10.6 &
 done
+source_of pay-api
+stack terrarunner-ws-pay-api workspace.yaml WorkspaceName=pay-api Team=pay TeamNotifications=true DriftSchedule="rate(1 day)" \
+  RepositoryId=o/r Branch=main Directory=infra Tool=opentofu IacVersion=1.10.6 &
 wait # a workspace that failed shows up below
 newest() { aws codepipeline list-pipeline-executions --pipeline-name "terrarunner-$1" --query 'pipelineExecutionSummaries[0].pipelineExecutionId' --output text; }
 
@@ -140,7 +144,8 @@ start() { cli run "$@" 2>/dev/null; }
 waits() { cli wait "$1" "$2" --timeout 60; echo "exit $?"; }
 json() { cli show "$1" "$2" --json; }
 
-expect "list shows the workspaces" "app auto stops" "$(cli list | sort | xargs)"
+expect "list shows the workspaces" "app auto pay-api stops" "$(cli list | sort | xargs)"
+expect "list --team shows a team's" "pay-api" "$(cli list --team pay | xargs)"
 
 notified() { aws codebuild list-builds-for-project --project-name terrarunner-app-notify --query 'length(ids)' --output text; }
 # The real verify.sh, against this run.
@@ -235,12 +240,41 @@ auto_tests() {
   expect "and show says it's a check" "check $run of auto: Succeeded" "$(cli show auto "$run")"
 }
 
+# ---- A team's workspace, with drift checks ------------------------------------------
+team_tests() {
+  local run first
+  notifies() { aws codebuild list-builds-for-project --project-name terrarunner-pay-api-notify --query 'length(ids)' --output text; }
+  # The real notify.sh, as the notify build runs it after a drift check.
+  drift() {
+    WORKSPACE=pay-api BRANCH=main PIPELINE_NAME=terrarunner-pay-api_drift PIPELINE_EXECUTION_ID="$1" LOG_GROUP=/terrarunner/codebuild \
+      NOTIFY_TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:terrarunner-team-pay-notifications bash "$here/../src/scripts/notify.sh" drift 2>&1
+  }
+  expect "the schedule starts the drift pipeline" "rate(1 day) terrarunner-pay-api_drift" "$(aws scheduler get-schedule --name terrarunner-pay-api-drift \
+    --query '[ScheduleExpression, Target.Arn]' --output text | sed 's/\tarn.*:/ /')"
+  # shellcheck disable=SC2016 # a JMESPath literal
+  expect "its messages go to the team's topic" "terrarunner-team-pay-notifications" "$(aws codebuild batch-get-projects --names terrarunner-pay-api-verify \
+    --query 'projects[0].environment.environmentVariables[?name==`NOTIFY_TOPIC_ARN`].value' --output text)"
+  first="$(newest pay-api_drift)"
+  expect "a drift check never waits or applies" $'Succeeded\nexit 0' "$(waits pay-api "$first")"
+  expect "and show says what it is" "drift check $first of pay-api: Succeeded" "$(cli show pay-api "$first")"
+  expect "a new pipeline's first check sends nothing" "no message" "$(drift "$first")"
+  run="$(aws codepipeline start-pipeline-execution --name terrarunner-pay-api_drift --query pipelineExecutionId --output text)"
+  waits pay-api "$run" >/dev/null
+  drift "$run" >/dev/null
+  expect "drift sends a message to the team" "TerraRunner pay-api: DRIFT FOUND, 1 to add" "$(messages)"
+  expect "with the change" "create aws_sns_topic.a" "$(messages)"
+  expect "and the run that waits" "waiting for approval ($(newest pay-api))" "$(messages)"
+  for _ in $(seq 10); do [[ "$(notifies)" -ge 2 ]] && break; sleep 1; done
+  expect "a finished drift check starts the notify build" 2 "$(notifies)"
+}
+
 # Side by side: most of the time goes on starting the AWS CLI.
 approval_tests >"$tmp/approval.log" 2>&1 &
 stop_tests >"$tmp/stop.log" 2>&1 &
 auto_tests >"$tmp/auto.log" 2>&1 &
+team_tests >"$tmp/team.log" 2>&1 &
 wait
-for t in approval stop auto; do
+for t in approval stop auto team; do
   cat "$tmp/$t.log"
   grep -q '^ok' "$tmp/$t.log" || { echo "FAIL $t tests didn't run"; failed=1; }
   if grep -q '^FAIL' "$tmp/$t.log"; then failed=1; fi

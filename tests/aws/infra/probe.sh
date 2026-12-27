@@ -38,7 +38,7 @@ path() { aws ssm get-parameters-by-path --path "$1" --recursive; }
 
 account="$(AWS_PROFILE=terrarunner-target aws sts get-caller-identity --query Account --output text)"
 suffix="$account-$AWS_REGION"
-topic="arn:aws:sns:$AWS_REGION:$account:terrarunner-aws-test-email"
+topic="arn:aws:sns:$AWS_REGION:$account:terrarunner-team-aws-notifications"
 iam="arn:aws:iam::$account"
 
 if [[ "$1" == plan ]]; then

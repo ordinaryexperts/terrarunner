@@ -2,6 +2,9 @@
 # entry in workspaces.yaml. To add, change or remove a workspace, edit the
 # YAML, merge, and approve the admin plan.
 #
+# With several teams, teams.yaml says what each team may use, and each team
+# lists its workspaces in teams/<team>.yaml. teams.tf checks them.
+#
 # This workspace itself is created once with the CLI (see the README)
 # and is not listed in workspaces.yaml.
 terraform {
@@ -36,6 +39,18 @@ variable "apply_before_merge" {
   description = "Whether workspaces apply from their branch before merge, unless they set their own (see the README)."
 }
 
+variable "drift_schedule" {
+  type        = string
+  default     = ""
+  description = "When workspaces check for drift, unless they set their own, e.g. rate(1 day). Empty: never."
+}
+
+variable "slack_workspace_id" {
+  type        = string
+  default     = ""
+  description = "Slack workspace ID for teams' slack_channel_id (the one the core stack uses)."
+}
+
 variable "admin_stack_name" {
   type        = string
   default     = "terrarunner-ws-admin"
@@ -48,11 +63,13 @@ variable "core_stack_name" {
 }
 
 locals {
-  workspaces = yamldecode(file("${path.module}/workspaces.yaml")).workspaces
+  # teams.tf adds the teams' workspaces.
+  shared_workspaces = yamldecode(file("${path.module}/workspaces.yaml")).workspaces
 }
 
 resource "aws_cloudformation_stack" "workspace" {
   for_each     = local.workspaces
+  depends_on   = [aws_cloudformation_stack.team] # a team's topics come first
   name         = "terrarunner-ws-${each.key}"
   template_url = var.workspace_template_url
   capabilities = ["CAPABILITY_NAMED_IAM"]
@@ -75,14 +92,22 @@ resource "aws_cloudformation_stack" "workspace" {
     ApprovalTimeoutMinutes    = tostring(try(each.value.approval_timeout_minutes, 1440))
     ApplyBeforeMerge          = tostring(try(each.value.apply_before_merge, var.apply_before_merge))
     CheckVariables            = try(each.value.check_variables, "shared")
+    DriftSchedule             = try(each.value.drift_schedule, var.drift_schedule)
+    Team                      = try(local.workspace_team[each.key], "")
+    TeamNotifications         = tostring(try(local.team_notifies[local.workspace_team[each.key]], false))
     RemoteStateReadWorkspaces = join(",", try(each.value.remote_state_read, []))
   }
 
-  tags = {
-    "terrarunner:workspace" = each.key
-  }
+  tags = merge(
+    { "terrarunner:workspace" = each.key },
+    contains(keys(local.workspace_team), each.key) ? { "terrarunner:team" = local.workspace_team[each.key] } : {},
+  )
 
   lifecycle {
+    precondition {
+      condition     = length(local.team_errors) == 0
+      error_message = "Team rules:\n- ${join("\n- ", local.team_errors)}"
+    }
     precondition {
       condition     = can(regex("^[a-z0-9][a-z0-9-]{0,29}$", each.key))
       error_message = "workspace ${each.key}: names are lowercase letters, digits and hyphens, at most 30 characters."

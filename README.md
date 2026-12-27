@@ -16,6 +16,7 @@ Moving workspaces off Terraform Cloud / HCP Terraform is a supported use case (s
 - [Installation](#installation)
 - [Day-to-day use](#day-to-day-use)
 - [Multi-team installs](#multi-team-installs)
+- [Drift detection](#drift-detection)
 - [Applying before merge](#applying-before-merge)
 - [Command line, scripts and AI agents](#command-line-scripts-and-ai-agents)
 - [Migrating from Terraform Cloud](#migrating-from-terraform-cloud)
@@ -38,6 +39,8 @@ Moving workspaces off Terraform Cloud / HCP Terraform is a supported use case (s
 - **Pull-request plans in CI.** Bitbucket Pipelines or GitHub Actions plan every workspace a pull request changes and report the results on the pull request, through an OIDC role that can only run checks.
 - **Variables and secrets** come from SSM Parameter Store.
 - **Notifications** by email, Slack or both, with the same message on each: when a plan is waiting for approval (with its changes and the approve command), when it's applied, and when a run fails (with where and why). Runs with no changes send nothing.
+- **Drift detection (optional).** Plan a workspace on a schedule and get a message when something changed outside TerraRunner.
+- **Teams (optional).** Say which accounts and repositories each team may use. Each team gets its own workspace file, access policies and notifications.
 - **The admin workspace.** Manage all workspaces from one `workspaces.yaml` that TerraRunner itself plans and applies.
 - **A CLI for people, scripts and AI agents** (`bin/terrarunner`), with JSON output.
 
@@ -282,40 +285,59 @@ One installation can serve many teams, each running and approving only its own w
 4. **Variables:** grant `ssm:PutParameter`, `ssm:GetParameter*` and `ssm:DeleteParameter` on `arn:aws:ssm:REGION:TOOLING:parameter/terrarunner/payments-*`, plus `kms:Encrypt` on the key used for `SecureString` parameters.
 5. **Workspace definitions:** teams propose changes to `workspaces.yaml` by pull request, and the platform team reviews and approves the admin plan.
 
-Limits of this today: all workspaces notify the same SNS topic (email or Slack channel), `workspaces.yaml` is one file that all teams edit, and nothing but review stops an entry from using another team's prefix or a production account without approval (the target account's `AllowedWorkspaces` still refuses it at run time).
+### Team files
 
-### Planned: team support
+With `teams.yaml`, the admin workspace checks these rules and creates each team's policies and notifications. Without it, everything works from `workspaces.yaml` alone.
 
-Not available yet. This is the intended design; feedback is welcome in an issue.
-
-- **`teams.yaml`**, owned by the platform team, next to the admin workspace's `main.tf`. It says what each team may use:
+- **`teams.yaml`**, owned by the platform team, next to the admin workspace's `main.tf`, says what each team may use:
   ```yaml
   teams:
     payments:
       accounts: ["111111111111", "222222222222"]
       production_accounts: ["222222222222"] # workspaces here must use approval
       repositories: ["acme/payments-infra"]
-      connections: ["arn:aws:codeconnections:us-west-2:111122223333:connection/…"] # optional; default: the core connection only
+      # Optional:
+      connections: ["arn:aws:codeconnections:us-west-2:111122223333:connection/…"] # besides the core stack's
+      roles: ["TerraRunnerApplyData"]       # besides TerraRunnerPlan and TerraRunnerApply
+      remote_state_read: ["network-prod"]   # other teams' or shared workspaces whose state it may read
       notifications: { email: payments-infra@example.com, slack_channel_id: C0123456789 }
   ```
-- **`teams/<team>.yaml`**, owned by each team (through CODEOWNERS), lists that team's workspaces with the same fields as `workspaces.yaml`. The admin workspace reads all of them, and its plan fails, naming the file and entry, when an entry:
-  - doesn't start with `<team>-`, or has the same name as another entry
-  - targets an account not in the team's `accounts`
-  - uses a repository not in the team's `repositories`, or a connection not in its `connections`
+  A Slack channel also needs `slack_workspace_id` in `terraform.tfvars`. A team without `notifications` uses the core stack's.
+- **`teams/<team>.yaml`** lists that team's workspaces, with the same fields as `workspaces.yaml`. The admin plan fails, naming the file and entry, when an entry:
+  - isn't named `<team>-<name>`, or is in two files
+  - targets an account that isn't in the team's `accounts`. Without `target_account`, that's the tooling account
+  - uses a repository, connection or role the team isn't allowed
   - turns approval off in one of the team's `production_accounts`
-- **A team stack (`team.yaml`)** for each team, created by the admin workspace. It holds:
-  - managed policies `terrarunner-team-<team>-viewer`, `-operator`, `-approver` and `-variables`, scoped by the team's prefix as above, to attach to the team's permission sets
-  - the team's own SNS topic, with its email and Slack channel
-- **Workspace stacks** get a `Team` parameter (tagged `terrarunner:team`) and send notifications to their team's topic instead of the install's.
-- **The CLI** gets `terrarunner list --team <team>`.
+  - reads the state of a workspace that isn't the team's or in its `remote_state_read`
+- **A team stack**, `terrarunner-team-<team>`, holds the policies `terrarunner-team-<team>-viewer`, `-operator`, `-approver` and `-variables`, which cover all of the team's workspaces, present and future, and the team's own notification topics. Attach the policies to the team's permission sets, instead of the inline policy above. Give `-variables` only to people who may approve.
+- **`terrarunner list --team <team>`** lists a team's workspaces.
 
-The platform team still approves admin plans, and each target account's `AllowedWorkspaces` stays the final check.
+To move an existing workspace to a team, move its entry from `workspaces.yaml` to `teams/<team>.yaml`. Its name must already start with `<team>-`: a new name is a new workspace, with an empty state.
+
+**Protect the admin directory.** Whoever can change `teams.yaml` or the `.tf` files there can change the rules. Give those files to the platform team and each `teams/<team>.yaml` to its team in `CODEOWNERS` (or your provider's equivalent), and require the owners' review. The platform team still approves every admin plan, and each target account's `AllowedWorkspaces` stays the final check.
 
 ### Scale and separate installs
 
-Each workspace creates 6 IAM roles, 3 managed policies, 2 pipelines and 1 stack in the tooling account. The default quota of 1,000 IAM roles per account allows about 160 workspaces. Ask for a quota increase before that, and check the CodePipeline and CloudFormation quotas too.
+Each workspace creates 6 IAM roles, 3 managed policies, 2 pipelines and 1 stack in the tooling account (with a drift schedule, one more role and pipeline). The default quota of 1,000 IAM roles per account allows about 160 workspaces. Ask for a quota increase before that, and check the CodePipeline and CloudFormation quotas too.
 
 You can also give each team or business unit its own installation in its own tooling account, with target accounts that trust only that account. Teams are then fully independent, including quotas and upgrades. But each installation needs its own core stack and connection, and whoever administers a tooling account can change its pipelines and skip their approvals. Use separate installations when teams need that independence. Keep one shared installation, run by a platform team, when a central group must keep control of production approvals.
+
+## Drift detection
+
+A workspace with a drift schedule is planned regularly against the head of its branch, and you get a message when the plan isn't empty: someone changed the infrastructure outside TerraRunner, or a merged change was never applied.
+
+Set `drift_schedule` for a workspace in `workspaces.yaml`, or for all of them in the admin workspace's `terraform.tfvars` (the `DriftSchedule` parameter of a workspace stack). It's off by default.
+
+```yaml
+drift_schedule: rate(1 day)              # or cron(0 6 ? * MON-FRI *), in UTC; "" turns it off
+```
+
+- Checks run in a pipeline of their own, `terrarunner-<ws>_drift`. It has only the check roles and no apply stage, so it can't change anything. Checks start within 15 minutes of the scheduled time.
+- The `DRIFT FOUND` message lists the changes a run would make. To undo the drift, start a run (`terrarunner run <ws>`) and approve it; to keep it, change the code to match. The message comes with every check until one or the other is done.
+- If a run is in progress or waiting for approval, the message says so: the changes may be its own.
+- There's no message when nothing changed, or while a branch applied before merge locks the workspace. A check that fails sends `DRIFT CHECK FAILED`.
+- With `check_variables: separate`, drift checks use the check variables, so different values there show up as drift.
+- Each check costs about two short builds.
 
 ## Applying before merge
 
@@ -370,7 +392,7 @@ Downloading needs read access to the runner bucket's `cli/` folder, which the vi
 
 | Command | What it does |
 |---|---|
-| `terrarunner list` | workspace names |
+| `terrarunner list [--team TEAM]` | workspace names, or one team's |
 | `terrarunner status WS` | stages, runs waiting for approval, recent runs |
 | `terrarunner check WS [--ref REF] [--target A]... [--replace A]...` | plan-only run of a pushed commit (default: the branch head); prints the execution id |
 | `terrarunner run WS [--ref REF] [--target A]... [--replace A]...` | real run: plan → approval → apply |

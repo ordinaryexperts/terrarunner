@@ -1,12 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: TerraRunner AWS test - topics that only the test reads, and two powerless roles to aim at.
+Description: TerraRunner AWS test - a queue that reads the test team's topics, a member of that team, and two powerless roles to aim at.
 Resources:
-  Email:
-    Type: AWS::SNS::Topic
-    Properties: { TopicName: terrarunner-aws-test-email }
-  Chat:
-    Type: AWS::SNS::Topic
-    Properties: { TopicName: terrarunner-aws-test-chat }
   Queue:
     Type: AWS::SQS::Queue
     Properties: { QueueName: terrarunner-aws-test, SqsManagedSseEnabled: true }
@@ -23,13 +17,35 @@ Resources:
             Resource: !GetAtt Queue.Arn
             Condition:
               ArnEquals:
-                aws:SourceArn: [!Ref Email, !Ref Chat]
+                aws:SourceArn:
+                  - !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-aws-notifications"
+                  - !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-aws-chat"
   EmailToQueue:
     Type: AWS::SNS::Subscription
-    Properties: { TopicArn: !Ref Email, Protocol: sqs, Endpoint: !GetAtt Queue.Arn }
+    Properties:
+      TopicArn: !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-aws-notifications"
+      Protocol: sqs
+      Endpoint: !GetAtt Queue.Arn
   ChatToQueue:
     Type: AWS::SNS::Subscription
-    Properties: { TopicArn: !Ref Chat, Protocol: sqs, Endpoint: !GetAtt Queue.Arn }
+    Properties:
+      TopicArn: !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:terrarunner-team-aws-chat"
+      Protocol: sqs
+      Endpoint: !GetAtt Queue.Arn
+  # Someone with all four of the team's policies, and nothing else.
+  Member:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: terrarunner-aws-test-member
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { AWS: !Ref AWS::AccountId }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/terrarunner/terrarunner-team-aws-viewer"
+        - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/terrarunner/terrarunner-team-aws-operator"
+        - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/terrarunner/terrarunner-team-aws-approver"
+        - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/terrarunner/terrarunner-team-aws-variables"
   # Stands in for an administrator listed in ProtectedPrincipalArns. Nobody can
   # assume either role, and they have no permissions.
   ProtectedRole:

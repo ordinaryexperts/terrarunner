@@ -1,0 +1,273 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  TerraRunner team (@@VERSION@@): viewer, operator, approver and variables
+  policies for every workspace named <team>-*, and the team's own
+  notification topics. The admin workspace creates one stack per team in
+  teams.yaml, in the tooling account (stack name terrarunner-team-<team>).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Team }
+        Parameters: [Team, ConnectionArns]
+      - Label: { default: Notifications }
+        Parameters: [NotificationEmail, SlackWorkspaceId, SlackChannelId]
+      - Label: { default: Advanced }
+        Parameters: [CoreStackName]
+
+Parameters:
+  CoreStackName:
+    Type: String
+    Default: terrarunner-core
+  # No hyphens: "pay-*" must never match a workspace of a team "pay-roll".
+  Team:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9]{0,19}$"
+    Description: Lowercase letters and digits, no hyphens. Its workspaces are named <team>-<name>.
+  ConnectionArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Connections the team's workspaces use besides the core stack's.
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Address that gets the team's messages (AWS sends it a confirmation first).
+  SlackWorkspaceId:
+    Type: String
+    Default: ""
+    Description: Slack workspace (team) ID already authorized in Amazon Q Developer in chat applications.
+  SlackChannelId:
+    Type: String
+    Default: ""
+    Description: Optional. Slack channel ID that gets the team's messages.
+
+Rules:
+  SlackNeedsWorkspace:
+    RuleCondition: !Not [!Equals [!Ref SlackChannelId, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SlackWorkspaceId, ""]]
+        AssertDescription: SlackChannelId needs SlackWorkspaceId.
+
+Conditions:
+  HasConnections: !Not [!Equals [!Join ["", !Ref ConnectionArns], ""]]
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+  HasSlack: !And
+    - !Not [!Equals [!Ref SlackWorkspaceId, ""]]
+    - !Not [!Equals [!Ref SlackChannelId, ""]]
+
+Resources:
+  # ---- Notifications --------------------------------------------------------
+  # Same messages as the core stack's topics, for this team's workspaces.
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "terrarunner-team-${Team}-notifications"
+      DisplayName: TerraRunner
+
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  ChatTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "terrarunner-team-${Team}-chat"
+      DisplayName: TerraRunner
+
+  ChatTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref ChatTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref ChatTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # No permissions, as in the core stack.
+  SlackChannelRole:
+    Type: AWS::IAM::Role
+    Condition: HasSlack
+    Properties:
+      Path: /terrarunner-chat/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: chatbot.amazonaws.com }
+            Action: sts:AssumeRole
+
+  SlackChannel:
+    Type: AWS::Chatbot::SlackChannelConfiguration
+    Condition: HasSlack
+    Properties:
+      ConfigurationName: !Sub "terrarunner-team-${Team}"
+      SlackWorkspaceId: !Ref SlackWorkspaceId
+      SlackChannelId: !Ref SlackChannelId
+      IamRoleArn: !GetAtt SlackChannelRole.Arn
+      GuardrailPolicies: [!Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"]
+      SnsTopicArns: [!Ref ChatTopic]
+      LoggingLevel: ERROR
+
+  # ---- Who can see, run and approve -----------------------------------------
+  # The workspace stacks' policies, for all of the team's workspaces at once,
+  # present and future. "_" can't be in a workspace name, so the names of
+  # check and drift pipelines and log streams match only this team's.
+  # Descriptions are immutable: changing one replaces the policy, which fails.
+  ViewerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "terrarunner-team-${Team}-viewer"
+      Path: /terrarunner/
+      Description: !Sub "View TerraRunner runs and build logs of team ${Team}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListPipelines
+            Effect: Allow
+            Action: codepipeline:ListPipelines
+            Resource: "*"
+          - Sid: Pipelines
+            Effect: Allow
+            Action: [codepipeline:Get*, codepipeline:List*]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${Team}-*"
+              - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${Team}-*/*"
+          - Sid: Builds
+            Effect: Allow
+            Action: [codebuild:BatchGetBuilds, codebuild:ListBuildsForProject, codebuild:BatchGetProjects]
+            Resource: !Sub "arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/terrarunner-${Team}-*"
+          - Sid: Connection
+            Effect: Allow
+            Action: [codeconnections:GetConnection, codestar-connections:GetConnection]
+            Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-ConnectionArn" }
+          - !If
+            - HasConnections
+            - Sid: TeamConnections
+              Effect: Allow
+              Action: [codeconnections:GetConnection, codestar-connections:GetConnection]
+              Resource: !Ref ConnectionArns
+            - !Ref AWS::NoValue
+          - Sid: ConnectionHost
+            Effect: Allow
+            Action: [codeconnections:GetHost, codestar-connections:GetHost]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:codeconnections:${AWS::Region}:${AWS::AccountId}:host/*"
+              - !Sub "arn:${AWS::Partition}:codestar-connections:${AWS::Region}:${AWS::AccountId}:host/*"
+          - Sid: Logs
+            Effect: Allow
+            Action: logs:GetLogEvents
+            Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/terrarunner/codebuild:log-stream:${Team}-*"
+          - Sid: BranchLock
+            Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner-locks/${Team}-*"
+          - Sid: LogsKey
+            Effect: Allow
+            Action: kms:Decrypt
+            Resource: { "Fn::ImportValue": !Sub "${CoreStackName}-LogsKeyArn" }
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub "logs.${AWS::Region}.amazonaws.com"
+
+  OperatorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "terrarunner-team-${Team}-operator"
+      Path: /terrarunner/
+      Description: !Sub "Start TerraRunner runs and checks of team ${Team}, without approving (attach with the viewer policy)"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Runs
+            Effect: Allow
+            Action: [codepipeline:StartPipelineExecution, codepipeline:RetryStageExecution]
+            Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${Team}-*"
+          # Only the schedule starts drift checks: a message about drift must
+          # not come from a commit someone picked.
+          - Sid: NotDriftChecks
+            Effect: Deny
+            Action: [codepipeline:StartPipelineExecution, codepipeline:RetryStageExecution]
+            Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${Team}-*_drift"
+          - Sid: StopChecks
+            Effect: Allow
+            Action: codepipeline:StopPipelineExecution
+            Resource: !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${Team}-*_check"
+
+  ApproverPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "terrarunner-team-${Team}-approver"
+      Path: /terrarunner/
+      Description: !Sub "Approve or reject TerraRunner applies of team ${Team} (attach with the viewer policy)"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Approve
+            Effect: Allow
+            Action: codepipeline:PutApprovalResult
+            Resource:
+              - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${Team}-*/Apply/Approval"
+              - !Sub "arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:terrarunner-${Team}-*/ManualRunApproval/Approval"
+          - Sid: Unlock
+            Effect: Allow
+            Action: ssm:DeleteParameter
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner-locks/${Team}-*"
+
+  # Writing variables is part of a workspace's apply rights: give this only to
+  # people who may approve.
+  VariablesPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "terrarunner-team-${Team}-variables"
+      Path: /terrarunner/
+      Description: !Sub "Read and write the variables of team ${Team}'s TerraRunner workspaces (part of their apply rights)"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Variables
+            Effect: Allow
+            Action:
+              - ssm:GetParameter
+              - ssm:GetParameters
+              - ssm:GetParametersByPath
+              - ssm:GetParameterHistory
+              - ssm:PutParameter
+              - ssm:DeleteParameter
+              - ssm:DeleteParameters
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/terrarunner/${Team}-*"
+
+Outputs:
+  Version: { Value: "@@VERSION@@" }
+  ViewerPolicyArn: { Value: !Ref ViewerPolicy }
+  OperatorPolicyArn: { Value: !Ref OperatorPolicy }
+  ApproverPolicyArn: { Value: !Ref ApproverPolicy }
+  VariablesPolicyArn: { Value: !Ref VariablesPolicy }
+  NotificationTopicArn: { Value: !Ref NotificationTopic }
+  ChatTopicArn: { Value: !Ref ChatTopic }

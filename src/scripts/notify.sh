@@ -7,7 +7,9 @@
 #
 # verify.sh sources this file for its plan-ready message and terrarunner.sh
 # for its applied message.
-# Run directly, "notify.sh failed" is the workspace's notify build, which the
+# Run directly, "notify.sh failed" and "notify.sh drift" are the workspace's
+# notify build. "drift" reads a finished drift check: it sends a message if
+# the plan has changes or the check failed. "failed" is the workspace's notify build, which the
 # workspace's EventBridge rule starts when a run of its main pipeline fails
 # (PIPELINE_NAME, PIPELINE_EXECUTION_ID, WORKSPACE, LOG_GROUP). It says where
 # the run failed and why: who rejected it and their comment, or TerraRunner's
@@ -35,6 +37,7 @@ notify() {
       *" SUCCEEDED"*) icon="✅ " ;;
       *" FAILED"* | *" REJECTED"*) icon="❌ " ;;
       *" APPROVAL NEEDED"*) icon="⏳ " ;;
+      *" DRIFT FOUND"*) icon="⚠️ " ;;
     esac
     msg="$(jq -n --arg title "$icon$subject" --arg body "$("$fn" slack "$@")" \
       '{version: "1.0", source: "custom",
@@ -130,7 +133,10 @@ failed_main() {
   fi
   if [[ -n "$build" && -n "${LOG_GROUP:-}" ]]; then
     local stream="$WORKSPACE"
-    case "$build" in *-gate:* | *-verify:*) stream="${WORKSPACE}_gate" ;; esac
+    case "$build" in
+      *-gate:* | *-verify:*) stream="${WORKSPACE}_gate" ;;
+      *_check:*) stream="${WORKSPACE}_check" ;;
+    esac
     errors="$(aws logs filter-log-events --log-group-name "$LOG_GROUP" \
       --log-stream-names "$stream/${build#*:}" --filter-pattern '"TERRARUNNER: ERROR:"' \
       --output json 2>/dev/null | jq -r '[.events[].message | rtrimstr("\n")
@@ -138,6 +144,7 @@ failed_main() {
   fi
   FAILED_EX="$ex" FAILED_ACT="$act" FAILED_KIND="$kind" FAILED_ERRORS="$errors" FAILED_BUILD="$build"
   [[ "$kind" != failed ]] || kind="run failed"
+  [[ "$PIPELINE_NAME" != *_drift ]] || kind="drift check failed"
   notify "${WORKSPACE}: $(tr '[:lower:]' '[:upper:]' <<<"$kind")" failed_body
 }
 
@@ -189,6 +196,7 @@ failed_body() {
   if [[ -n "$commit" ]]; then
     printf 'Run: commit %s' "$(code "$fmt" "${commit:0:12}")"
     [[ -n "$msg" ]] && printf ' ("%s")' "$(esc "$fmt" "$msg")"
+    [[ "$PIPELINE_NAME" != *_drift ]] || trigger="drift check"
     case "$trigger" in
       WebhookV2 | Webhook) printf ', push%s' "$(esc "$fmt" "${pushed_branch:+ to $pushed_branch}")" ;;
       StartPipelineExecution) printf ', started by hand' ;;
@@ -204,11 +212,76 @@ failed_body() {
   printf 'Details:\n  %s\n' "$(code "$fmt" "terrarunner show $WORKSPACE $PIPELINE_EXECUTION_ID")"
 }
 
+# ---- Drift checks ----------------------------------------------------------
+drift_main() {
+  : "${WORKSPACE:?}" "${PIPELINE_NAME:?}" "${PIPELINE_EXECUTION_ID:?}" "${AWS_REGION:?}" "${LOG_GROUP:?}"
+  local ex plan summary build lock running
+  ex="$(aws codepipeline get-pipeline-execution --pipeline-name "$PIPELINE_NAME" \
+    --pipeline-execution-id "$PIPELINE_EXECUTION_ID" --output json)"
+  if [[ "$(jq -r .pipelineExecution.trigger.triggerType <<<"$ex")" == CreatePipeline ]]; then
+    log "this check ran because the pipeline is new, before the schedule: no message"
+    return 0
+  fi
+  # A branch applied before merge: AWS matches that branch, not this one.
+  if lock="$(aws ssm get-parameter --name "/terrarunner-locks/$WORKSPACE" --query Parameter.Name --output text 2>&1)"; then
+    log "the workspace is locked to a branch applied before merge: no message"
+    return 0
+  elif [[ "$lock" != *ParameterNotFound* ]]; then
+    log "WARNING: could not read the branch lock: $lock"
+  fi
+  if [[ "$(jq -r .pipelineExecution.status <<<"$ex")" != Succeeded ]]; then
+    failed_main
+    return
+  fi
+  plan="$(aws codepipeline list-action-executions --pipeline-name "$PIPELINE_NAME" \
+    --filter "pipelineExecutionId=$PIPELINE_EXECUTION_ID" --output json |
+    jq -c '[.actionExecutionDetails[] | select(.actionName == "Plan" and .status == "Succeeded")] | sort_by(.startTime) | last // {}')"
+  case "$(jq -r '.output.outputVariables.HAS_CHANGES // empty' <<<"$plan")" in
+    false) log "no drift"; return 0 ;;
+    true) ;;
+    *) echo "TERRARUNNER: ERROR: the check didn't say whether it found changes" >&2; return 1 ;;
+  esac
+  # The plan ran the workspace's code: it can say wrong numbers, not other text.
+  summary="$(jq -r '.output.outputVariables.SUMMARY // empty' <<<"$plan")"
+  [[ "$summary" =~ ^[0-9]+\ to\ add,\ [0-9]+\ to\ change,\ [0-9]+\ to\ destroy$ ]] || summary="see the plan"
+  build="$(jq -r '.output.executionResult.externalExecutionId // empty' <<<"$plan")"
+  DRIFT_CHANGES="$(aws logs filter-log-events --log-group-name "$LOG_GROUP" \
+    --log-stream-names "${WORKSPACE}_check/${build#*:}" --filter-pattern '"TERRARUNNER: CHANGE"' \
+    --output json | jq -c '[.events[].message | capture("^TERRARUNNER: CHANGE (?<action>[a-z-]+) (?<address>.+?)\n?$")
+      | select(.action != "read")]')" || DRIFT_CHANGES="[]"
+  running="$(aws codepipeline list-pipeline-executions --pipeline-name "terrarunner-$WORKSPACE" --max-items 20 \
+    --output json | jq -r '[.pipelineExecutionSummaries[] | select(.status == "InProgress") | .pipelineExecutionId] | first // empty')" || running=""
+  DRIFT_SUMMARY="$summary" DRIFT_RUNNING="$running"
+  DRIFT_COMMIT="$(jq -r '.pipelineExecution.artifactRevisions[0].revisionId // empty' <<<"$ex")"
+  notify "${WORKSPACE}: DRIFT FOUND, ${summary}" drift_body
+}
+
+# drift_body FMT
+drift_body() {
+  printf "%s: what's in AWS doesn't match the code on %s. Nothing was changed.\n\n" "$WORKSPACE" "$(esc "$1" "${BRANCH:-its branch}")"
+  if [[ -n "$DRIFT_RUNNING" ]]; then
+    printf 'A run is in progress or waiting for approval (%s), so these may be changes it has not applied yet.\n\n' "$(code "$1" "$DRIFT_RUNNING")"
+  else
+    printf 'Something changed outside TerraRunner, or merged code was never applied.\n\n'
+  fi
+  printf 'To match the code again: %s\n' "$DRIFT_SUMMARY"
+  [[ -z "$DRIFT_COMMIT" ]] || printf 'Commit: %s\n' "$(code "$1" "${DRIFT_COMMIT:0:12}")"
+  jq -r --arg fmt "$1" '
+    def clean: gsub("[[:cntrl:]]+"; " ") | .[:300] | if $fmt == "slack" then "`\(gsub("`"; "") | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;"))`" else . end;
+    if length == 0 then empty else "", "Changes:", (.[:50][] | "  \(.action) \(.address | clean)"),
+      (if length > 50 then "  ... and \(length - 50) more (see the plan)" else empty end) end' <<<"$DRIFT_CHANGES"
+  printf '\nTo put AWS back to what the code says, start a run and approve it:\n  %s\n' "$(code "$1" "terrarunner run $WORKSPACE")"
+  printf 'To keep what is in AWS, change the code to match.\n\n'
+  printf 'The plan:\n  %s\n' "$(code "$1" "terrarunner show $WORKSPACE $PIPELINE_EXECUTION_ID --plan")"
+  printf '%s\n' "$(link "$1" "The check in the console" "$(console_url)")"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   log() { echo "TERRARUNNER: $*"; }
   case "${1:-}" in
     failed) failed_main ;;
-    *) echo "usage: notify.sh failed" >&2; exit 2 ;;
+    drift) drift_main ;;
+    *) echo "usage: notify.sh failed | drift" >&2; exit 2 ;;
   esac
 fi
