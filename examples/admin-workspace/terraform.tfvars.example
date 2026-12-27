@@ -6,3 +6,5 @@ workspace_template_url = "https://terrarunner-runner-<account>-<region>.s3.<regi
 repository = "<owner>/<repo>"
 branch     = "main"
 # apply_before_merge = true # apply from the branch, then merge (see the README)
+# drift_schedule     = "rate(1 day)" # look for changes made outside TerraRunner
+# slack_workspace_id = "T0123456789" # for teams' Slack channels (teams.yaml)

@@ -2,6 +2,22 @@
 
 All notable changes to TerraRunner are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes: they're marked **Breaking**, with what to do.
 
+## [Unreleased]
+
+### Added
+
+- Scheduled drift detection: `drift_schedule` in `workspaces.yaml` or the admin workspace's `terraform.tfvars` (`DriftSchedule` on the workspace stack). A plan-only pipeline, `terrarunner-<ws>_drift`, runs on the schedule and sends a message when something changed outside TerraRunner. Off by default.
+- Team support in the admin workspace example (`teams.tf`): `teams.yaml` says which accounts, repositories, connections, roles and states each team may use, and each team lists its workspaces in `teams/<team>.yaml`. The plan fails when an entry breaks a rule.
+- `team.yaml`, a stack for each team, with viewer, operator, approver and variables policies for all of its workspaces, and its own email and Slack notifications.
+- `terrarunner list --team <team>`.
+- `ProtectTerraRunner` and the permissions boundary also cover EventBridge Scheduler schedules named `terrarunner-*`.
+
+### Upgrading
+
+1. Update the core stack, then each `target-account.yaml` stack, then the admin workspace's own stack.
+2. Copy the new `main.tf` and `teams.tf` of `examples/admin-workspace` into your admin workspace, keeping your own changes, and set `workspace_template_url` to the new version. Without `teams.yaml` or a `drift_schedule`, workspaces behave as before.
+3. Update the CLI.
+
 ## [0.1.1] - 2026-12-26
 
 Corrections to the install guide, from following it in an empty AWS account. The templates and scripts are the same as in 0.1.0, so there's no need to upgrade.

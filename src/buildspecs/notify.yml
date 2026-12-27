@@ -7,4 +7,4 @@ phases:
       - unzip -q -o /tmp/runner.zip -d /tmp/terrarunner
   build:
     commands:
-      - bash /tmp/terrarunner/notify.sh failed
+      - bash /tmp/terrarunner/notify.sh "$NOTIFY_ABOUT"

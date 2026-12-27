@@ -93,6 +93,17 @@ def main():
     check("no plan build value goes into another action's settings",
           not any("#{Plan." in str(v) for p in ("Pipeline", "CheckPipeline")
                   for v in strings(ws[p]) if not v.startswith("#{Plan.HAS_CHANGES}")))
+    check("only the schedule starts drift checks", all(
+        "_drift" not in json.dumps(s["Resource"]) and "DriftPipeline" not in json.dumps(s["Resource"])
+        for s in ws["OperatorPolicy"]["Properties"]["PolicyDocument"]["Statement"]))
+    # Every resource a team's policies name is under the team's prefix.
+    team = load("team.yaml")
+    shared = ("ListPipelines", "Connection", "TeamConnections", "ConnectionHost", "LogsKey")
+    for name in ("ViewerPolicy", "OperatorPolicy", "ApproverPolicy", "VariablesPolicy"):
+        doc = team[name]["Properties"]["PolicyDocument"]
+        rest = [s for s in (s["If"][1] if "If" in s else s for s in doc["Statement"]) if s["Sid"] not in shared]
+        check(f"a team's {name} covers only the team's workspaces",
+              all("${Team}-*" in r for s in rest for r in strings(s["Resource"])))
     for role in ("PlanStateRole", "CheckStateRole"):
         text = json.dumps([s for s in ws[role]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
                            if "s3:Put" in str(s["Action"]) and not str(s["Resource"]).count(".tflock")])

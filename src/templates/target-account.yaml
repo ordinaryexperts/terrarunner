@@ -214,6 +214,10 @@ Resources:
             Effect: Deny
             NotAction: [events:Describe*, events:List*]
             Resource: !Sub "arn:${AWS::Partition}:events:*:*:rule/terrarunner-*"
+          - Sid: TerraRunnerSchedules
+            Effect: Deny
+            NotAction: [scheduler:Get*, scheduler:List*]
+            Resource: !Sub "arn:${AWS::Partition}:scheduler:*:*:schedule/*/terrarunner-*"
           - Sid: TerraRunnerKeys
             Effect: Deny
             Action: kms:*
@@ -309,6 +313,10 @@ Resources:
             Effect: Deny
             NotAction: [events:Describe*, events:List*]
             Resource: !Sub "arn:${AWS::Partition}:events:*:*:rule/terrarunner-*"
+          - Sid: TerraRunnerSchedules
+            Effect: Deny
+            NotAction: [scheduler:Get*, scheduler:List*]
+            Resource: !Sub "arn:${AWS::Partition}:scheduler:*:*:schedule/*/terrarunner-*"
           - Sid: TerraRunnerKeys
             Effect: Deny
             Action: kms:*
