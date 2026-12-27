@@ -2,7 +2,7 @@
 
 All notable changes to TerraRunner are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version can contain breaking changes: they're marked **Breaking**, with what to do.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-26
 
 ### Added
 
@@ -82,5 +82,6 @@ The first release: a plan → approve → apply pipeline for Terraform and OpenT
 - Runs planned before the upgrade and applied after it fail with "the saved plan has no variables fingerprint": start them again.
 - The viewer policy can read the source connection and its host (`GetConnection`, `GetHost`), which the CLI needs for `--ref` with a name. It still can't use the connection.
 
+[0.2.0]: https://github.com/ordinaryexperts/terrarunner/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ordinaryexperts/terrarunner/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ordinaryexperts/terrarunner/releases/tag/v0.1.0
