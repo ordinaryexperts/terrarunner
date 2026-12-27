@@ -120,7 +120,7 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 ### 1. Core stack (tooling account)
 
 ```sh
-git clone --branch v0.1.1 https://github.com/ordinaryexperts/terrarunner.git && cd terrarunner
+git clone --branch v0.2.0 https://github.com/ordinaryexperts/terrarunner.git && cd terrarunner
 make package
 aws cloudformation deploy --stack-name terrarunner-core \
   --template-file build/templates/core.yaml --capabilities CAPABILITY_IAM \
